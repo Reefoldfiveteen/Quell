@@ -1,0 +1,23 @@
+<resources>
+    <string name="app_name">Quell</string>
+    <string name="nav_monitor">Monitor</string>
+    <string name="nav_apps">Aplikasi</string>
+    <string name="nav_guard">BG Guard</string>
+    <string name="nav_permissions">Izin</string>
+    <string name="nav_settings">Setelan</string>
+    <string name="all_unlocked_badge">ALL FEATURES UNLOCKED</string>
+    <string name="hero_monitor_title">System Task Monitor</string>
+    <string name="hero_monitor_subtitle">CPU, RAM, Swap, Jaringan &amp; Proses Real-Time</string>
+    <string name="bg_guard_title">Background Auto-Start Guard</string>
+    <string name="bg_guard_subtitle">Cegah aplikasi berjalan otomatis di latar belakang &amp; saat boot</string>
+    <string name="sweep_restricted_action">Hentikan Semua Terbatas</string>
+    <string name="export_adb_script">Skrip ADB / Shizuku</string>
+    <string name="search_apps_hint">Cari nama aplikasi atau paket…</string>
+    <string name="search_process_hint">Cari proses atau PID…</string>
+    <string name="no_apps_found">Tidak ada aplikasi yang cocok dengan filter ini.</string>
+    <string name="no_processes_found">Tidak ada proses aktif terdeteksi.</string>
+    <string name="copy_command">Salin Perintah</string>
+    <string name="share_command">Bagikan</string>
+    <string name="open_app_settings">Setelan Baterai / Info</string>
+    <string name="close_label">Tutup</string>
+</resources>

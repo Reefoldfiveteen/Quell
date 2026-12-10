@@ -1,0 +1,6 @@
+{
+  "name": "Quell",
+  "description": "Quell background bloat. Real-time RAM monitor, process killer, and background execution manager powered by Shizuku.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

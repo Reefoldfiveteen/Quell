@@ -1,0 +1,39 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="512"
+    android:viewportHeight="512">
+
+    <!-- Scaled safely inside the 66dp adaptive icon safe zone -->
+    <group
+        android:pivotX="256"
+        android:pivotY="256"
+        android:scaleX="0.82"
+        android:scaleY="0.82">
+
+        <!-- Cincin 'Q' / Power (Cyan #00BAD4) -->
+        <path
+            android:pathData="M318.5,156.0 A118,118 0 1,1 193.5,156.0"
+            android:strokeWidth="36"
+            android:strokeColor="#00BAD4"
+            android:strokeLineCap="butt" />
+
+        <!-- Garis Vertikal Power Atas (Cyan #00BAD4) -->
+        <path
+            android:fillColor="#00BAD4"
+            android:pathData="M244,96 L268,96 A6,6 0 0 1 274,102 L274,200 A6,6 0 0 1 268,206 L244,206 A6,6 0 0 1 238,200 L238,102 A6,6 0 0 1 244,96 Z" />
+
+        <!-- Ekor Diagonal 'Q' / Slash (Coral Crimson #FF3B47) diputar tepat 45 derajat -->
+        <group
+            android:pivotX="256"
+            android:pivotY="256"
+            android:rotation="45">
+            <path
+                android:fillColor="#FF3B47"
+                android:pathData="M294,238 L412,238 A4,4 0 0 1 416,242 L416,270 A4,4 0 0 1 412,274 L294,274 A4,4 0 0 1 290,270 L290,242 A4,4 0 0 1 294,238 Z" />
+        </group>
+
+    </group>
+
+</vector>
