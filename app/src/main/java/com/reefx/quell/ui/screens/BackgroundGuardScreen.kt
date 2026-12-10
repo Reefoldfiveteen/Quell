@@ -192,7 +192,7 @@ fun BackgroundGuardScreen(
                         }
                     }
 
-                    if (state.privilegeMode != PrivilegeMode.ROOT) {
+                    if (state.privilegeMode != PrivilegeMode.ROOT && state.privilegeMode != PrivilegeMode.SHIZUKU_GRANTED) {
                         Text(
                             text = s.bgGuardNonRootTip,
                             style = MaterialTheme.typography.bodySmall,

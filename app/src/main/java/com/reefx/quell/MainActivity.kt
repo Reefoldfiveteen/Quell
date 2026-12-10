@@ -59,10 +59,12 @@ import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
+import com.reefx.quell.data.system.ShizukuBridge
 import com.reefx.quell.ui.MainViewModel
 import com.reefx.quell.ui.UiEvent
 import com.reefx.quell.ui.components.AdbCommandDialog
 import com.reefx.quell.ui.components.AppDetailSheet
+import com.reefx.quell.ui.components.PrivilegePromptDialog
 import com.reefx.quell.ui.i18n.AppStrings
 import com.reefx.quell.ui.i18n.LocalAppStrings
 import com.reefx.quell.ui.i18n.resolveAppStrings
@@ -102,6 +104,11 @@ class MainActivity : ComponentActivity() {
         setContent {
             SysPulseApp()
         }
+    }
+
+    override fun onResume() {
+        super.onResume()
+        ShizukuBridge.refreshStatus()
     }
 }
 
@@ -244,7 +251,8 @@ fun SysPulseApp(viewModel: MainViewModel = viewModel()) {
                                     onToggleSystemProcesses = viewModel::toggleShowSystemProcesses,
                                     onRefreshProcesses = viewModel::refreshProcessesNow,
                                     onKillProcess = viewModel::killProcess,
-                                    onInspectPackage = { pkg -> viewModel.inspectApp(pkg) }
+                                    onInspectPackage = { pkg -> viewModel.inspectApp(pkg) },
+                                    onOpenPrivilegePrompt = viewModel::openPrivilegePrompt
                                 )
 
                                 MainTab.APPS -> AppsScreen(
@@ -253,7 +261,7 @@ fun SysPulseApp(viewModel: MainViewModel = viewModel()) {
                                     onQueryChange = viewModel::updateAppQuery,
                                     onFilterChange = viewModel::updateAppFilter,
                                     onSortChange = viewModel::updateAppSort,
-                                    onRefresh = viewModel::refreshPrivilegeAndApps,
+                                    onRefresh = { viewModel.refreshPrivilegeAndApps() },
                                     onInspectApp = { app -> viewModel.inspectApp(app.packageName) },
                                     onToggleBatchSelect = viewModel::toggleBatchSelection,
                                     onClearBatchSelection = viewModel::clearBatchSelection,
@@ -305,7 +313,10 @@ fun SysPulseApp(viewModel: MainViewModel = viewModel()) {
                                     onSizeUnitChange = viewModel::setSizeUnit,
                                     onShowSystemAppsChange = viewModel::setShowSystemApps,
                                     onAutoForceStopChange = viewModel::setAutoForceStopOnRestrict,
-                                    onRescanPrivilege = viewModel::refreshPrivilegeAndApps,
+                                    onRequestShizuku = viewModel::requestShizukuPermission,
+                                    onOpenShizuku = viewModel::openShizukuApp,
+                                    onRequestRoot = viewModel::requestRootAccess,
+                                    onRescanPrivilege = { viewModel.refreshPrivilegeAndApps() },
                                     onOpenUsageAccess = { viewModel.privilegeExecutor.openUsageAccessSettings() },
                                     onClearLogs = viewModel::clearActionLogs
                                 )
@@ -369,6 +380,16 @@ fun SysPulseApp(viewModel: MainViewModel = viewModel()) {
                         snackbarHostState.showSnackbar(strings.copiedToast)
                     }
                 }
+            )
+        }
+
+        // Startup / On-Demand Shizuku & Root Access Prompt
+        if (state.showStartupPrivilegePrompt) {
+            PrivilegePromptDialog(
+                state = state,
+                onRequestShizuku = viewModel::requestShizukuPermission,
+                onRequestRoot = viewModel::requestRootAccess,
+                onContinueStandard = { viewModel.dismissStartupPrivilegePrompt(markSeen = true) }
             )
         }
     }

@@ -19,6 +19,8 @@ import com.reefx.quell.data.system.PermissionCategory
 import com.reefx.quell.data.system.PrivilegeExecutor
 import com.reefx.quell.data.system.PrivilegeMode
 import com.reefx.quell.data.system.ProcessItem
+import com.reefx.quell.data.system.ShizukuBridge
+import com.reefx.quell.data.system.ShizukuStatus
 import com.reefx.quell.data.system.SystemTelemetry
 import com.reefx.quell.data.system.SystemTelemetryReader
 import com.reefx.quell.ui.components.CommandSheetState
@@ -33,7 +35,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.collectLatest
-import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
@@ -63,6 +65,11 @@ enum class PermissionStatusFilter(val label: String) {
 
 data class MainUiState(
     val privilegeMode: PrivilegeMode = PrivilegeMode.STANDARD,
+    val shizukuStatus: ShizukuStatus = ShizukuStatus.NOT_INSTALLED,
+    val shizukuUid: Int = -1,
+    val isSuAvailableOnDevice: Boolean = false,
+    val isRequestingPrivilege: Boolean = false,
+    val showStartupPrivilegePrompt: Boolean = false,
     val hasUsageAccess: Boolean = false,
     val telemetry: SystemTelemetry = SystemTelemetry(),
     val cpuHistory: List<Float> = emptyList(),
@@ -128,9 +135,47 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private var pendingExportApkPath: String? = null
 
     init {
-        refreshPrivilegeAndApps()
+        ShizukuBridge.initialize(application) { granted ->
+            viewModelScope.launch {
+                val s = resolveAppStrings(settings.value.language)
+                val mode = privilegeExecutor.detectPrivilegeMode(forceRefresh = true)
+                _uiState.update {
+                    it.copy(
+                        privilegeMode = mode,
+                        shizukuStatus = ShizukuBridge.refreshStatus(),
+                        shizukuUid = ShizukuBridge.getShizukuUid(),
+                        isRequestingPrivilege = false,
+                        showStartupPrivilegePrompt = if (granted) false else it.showStartupPrivilegePrompt
+                    )
+                }
+                if (granted) {
+                    prefsRepo.setHasSeenPrivilegePrompt(true)
+                    _events.emit(UiEvent.ShowMessage(s.shizukuGrantedToast))
+                    refreshProcessesInternal()
+                } else {
+                    _events.emit(UiEvent.ShowMessage(s.shizukuDeniedToast))
+                }
+            }
+        }
+        observeShizukuStatus()
+        refreshPrivilegeAndApps(checkStartupPrompt = true)
         observePolicyChanges()
         startTelemetryLoop()
+    }
+
+    private fun observeShizukuStatus() {
+        viewModelScope.launch {
+            ShizukuBridge.status.collectLatest { shizukuStatus ->
+                val mode = privilegeExecutor.detectPrivilegeMode(forceRefresh = true)
+                _uiState.update {
+                    it.copy(
+                        shizukuStatus = shizukuStatus,
+                        shizukuUid = ShizukuBridge.getShizukuUid(),
+                        privilegeMode = mode
+                    )
+                }
+            }
+        }
     }
 
     private fun observePolicyChanges() {
@@ -178,18 +223,30 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun refreshPrivilegeAndApps() {
+    fun refreshPrivilegeAndApps(checkStartupPrompt: Boolean = false) {
         viewModelScope.launch {
             _uiState.update { it.copy(isLoadingApps = true) }
+            val shizukuStatus = ShizukuBridge.refreshStatus()
             val mode = privilegeExecutor.detectPrivilegeMode(forceRefresh = true)
+            val suPresent = privilegeExecutor.isSuBinaryPresent()
             val usageGranted = inspector.hasUsageStatsPermission()
+            val persistedSettings = prefsRepo.settingsFlow.first()
             val policyMap = policies.value.associateBy { it.packageName }
             val loadedApps = inspector.loadInstalledApps(policyMap)
-            val defaultFilter = if (settings.value.showSystemAppsByDefault) AppFilter.ALL else _uiState.value.appFilter
+            val defaultFilter = if (persistedSettings.showSystemAppsByDefault) AppFilter.ALL else _uiState.value.appFilter
+
+            val shouldPrompt = checkStartupPrompt &&
+                !persistedSettings.hasSeenPrivilegePrompt &&
+                mode != PrivilegeMode.SHIZUKU_GRANTED &&
+                mode != PrivilegeMode.ROOT
 
             _uiState.update {
                 it.copy(
                     privilegeMode = mode,
+                    shizukuStatus = shizukuStatus,
+                    shizukuUid = ShizukuBridge.getShizukuUid(),
+                    isSuAvailableOnDevice = suPresent,
+                    showStartupPrivilegePrompt = if (checkStartupPrompt) shouldPrompt else it.showStartupPrivilegePrompt,
                     hasUsageAccess = usageGranted,
                     apps = loadedApps,
                     appFilter = defaultFilter,
@@ -197,6 +254,87 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 )
             }
             refreshProcessesInternal()
+        }
+    }
+
+    fun openPrivilegePrompt() {
+        val shizukuStatus = ShizukuBridge.refreshStatus()
+        _uiState.update {
+            it.copy(
+                shizukuStatus = shizukuStatus,
+                shizukuUid = ShizukuBridge.getShizukuUid(),
+                isSuAvailableOnDevice = privilegeExecutor.isSuBinaryPresent(),
+                showStartupPrivilegePrompt = true
+            )
+        }
+    }
+
+    fun dismissStartupPrivilegePrompt(markSeen: Boolean = true) {
+        _uiState.update { it.copy(showStartupPrivilegePrompt = false) }
+        if (markSeen) {
+            viewModelScope.launch { prefsRepo.setHasSeenPrivilegePrompt(true) }
+        }
+    }
+
+    fun requestShizukuPermission() {
+        viewModelScope.launch {
+            val s = resolveAppStrings(settings.value.language)
+            val status = ShizukuBridge.requestPermission()
+            _uiState.update {
+                it.copy(
+                    shizukuStatus = status,
+                    shizukuUid = ShizukuBridge.getShizukuUid()
+                )
+            }
+            when (status) {
+                ShizukuStatus.GRANTED -> {
+                    val mode = privilegeExecutor.detectPrivilegeMode(forceRefresh = true)
+                    _uiState.update {
+                        it.copy(privilegeMode = mode, showStartupPrivilegePrompt = false)
+                    }
+                    prefsRepo.setHasSeenPrivilegePrompt(true)
+                    _events.emit(UiEvent.ShowMessage(s.shizukuGrantedToast))
+                    refreshProcessesInternal()
+                }
+                ShizukuStatus.NEED_PERMISSION -> {
+                    _events.emit(UiEvent.ShowMessage(s.shizukuRequestSentToast))
+                }
+                ShizukuStatus.NOT_RUNNING -> {
+                    _events.emit(UiEvent.ShowMessage(s.shizukuNotRunningToast))
+                    ShizukuBridge.openShizukuOrDownload(getApplication())
+                }
+                ShizukuStatus.NOT_INSTALLED -> {
+                    _events.emit(UiEvent.ShowMessage(s.shizukuNotInstalledToast))
+                    ShizukuBridge.openShizukuOrDownload(getApplication())
+                }
+            }
+        }
+    }
+
+    fun openShizukuApp() {
+        ShizukuBridge.openShizukuOrDownload(getApplication())
+    }
+
+    fun requestRootAccess() {
+        viewModelScope.launch {
+            val s = resolveAppStrings(settings.value.language)
+            _uiState.update { it.copy(isRequestingPrivilege = true) }
+            val (ok, _) = privilegeExecutor.requestRootAccess()
+            val mode = privilegeExecutor.detectPrivilegeMode(forceRefresh = true)
+            _uiState.update {
+                it.copy(
+                    isRequestingPrivilege = false,
+                    privilegeMode = mode,
+                    showStartupPrivilegePrompt = if (ok) false else it.showStartupPrivilegePrompt
+                )
+            }
+            if (ok) {
+                prefsRepo.setHasSeenPrivilegePrompt(true)
+                _events.emit(UiEvent.ShowMessage(s.rootGrantedToast))
+                refreshProcessesInternal()
+            } else {
+                _events.emit(UiEvent.ShowMessage(s.rootDeniedToast))
+            }
         }
     }
 
@@ -373,7 +511,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             )
             clearBatchSelection()
             val script = privilegeExecutor.buildBatchBackgroundGuardScript(selected)
-            if (_uiState.value.privilegeMode != PrivilegeMode.ROOT) {
+            val isPrivileged = _uiState.value.privilegeMode == PrivilegeMode.ROOT ||
+                _uiState.value.privilegeMode == PrivilegeMode.SHIZUKU_GRANTED
+            if (!isPrivileged) {
                 _uiState.update {
                     it.copy(
                         commandDialog = CommandSheetState(
@@ -384,7 +524,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     )
                 }
             } else {
-                _events.emit(UiEvent.ShowMessage("${selected.size} aplikasi berhasil dibatasi via Root."))
+                val via = if (_uiState.value.privilegeMode == PrivilegeMode.SHIZUKU_GRANTED) "Shizuku" else "Root"
+                _events.emit(UiEvent.ShowMessage("${selected.size} aplikasi berhasil dibatasi via $via."))
             }
             refreshProcessesInternal()
         }

@@ -3,7 +3,6 @@ package com.reefx.quell.data.system
 import android.app.ActivityManager
 import android.content.Context
 import android.content.Intent
-import android.content.pm.PackageManager
 import android.net.Uri
 import android.provider.Settings
 import androidx.core.content.FileProvider
@@ -18,38 +17,61 @@ class PrivilegeExecutor(private val context: Context) {
     @Volatile
     private var cachedMode: PrivilegeMode? = null
 
-    suspend fun detectPrivilegeMode(forceRefresh: Boolean = false): PrivilegeMode = withContext(Dispatchers.IO) {
+    @Volatile
+    private var rootGranted: Boolean = false
+
+    suspend fun detectPrivilegeMode(
+        forceRefresh: Boolean = false,
+        probeRoot: Boolean = false
+    ): PrivilegeMode = withContext(Dispatchers.IO) {
         if (!forceRefresh && cachedMode != null) return@withContext cachedMode!!
 
-        val hasRoot = checkRootAvailable()
+        val shizukuStatus = ShizukuBridge.refreshStatus()
+        if (shizukuStatus == ShizukuStatus.GRANTED) {
+            cachedMode = PrivilegeMode.SHIZUKU_GRANTED
+            return@withContext PrivilegeMode.SHIZUKU_GRANTED
+        }
+
+        if (probeRoot || rootGranted) {
+            rootGranted = checkRootAvailable()
+        }
+
         val mode = when {
-            hasRoot -> PrivilegeMode.ROOT
-            isPackageInstalled("moe.shizuku.privileged.api") -> PrivilegeMode.SHIZUKU_INSTALLED
+            rootGranted -> PrivilegeMode.ROOT
+            shizukuStatus == ShizukuStatus.NEED_PERMISSION ||
+                shizukuStatus == ShizukuStatus.NOT_RUNNING -> PrivilegeMode.SHIZUKU_INSTALLED
             else -> PrivilegeMode.STANDARD
         }
         cachedMode = mode
         mode
     }
 
-    private fun checkRootAvailable(): Boolean {
+    fun isSuBinaryPresent(): Boolean {
         val suPaths = listOf(
             "/system/bin/su",
             "/system/xbin/su",
             "/sbin/su",
             "/su/bin/su",
-            "/vendor/bin/su"
+            "/vendor/bin/su",
+            "/system/app/Superuser.apk"
         )
-        if (suPaths.none { File(it).exists() }) return false
-        return runRootCommand("id").first
+        return suPaths.any { File(it).exists() }
     }
 
-    private fun isPackageInstalled(pkg: String): Boolean {
-        return try {
-            context.packageManager.getPackageInfo(pkg, 0)
-            true
-        } catch (_: PackageManager.NameNotFoundException) {
-            false
-        }
+    /**
+     * Explicitly invokes `su -c id` to trigger the device's Superuser/Magisk/KernelSU prompt.
+     */
+    suspend fun requestRootAccess(): Pair<Boolean, String> = withContext(Dispatchers.IO) {
+        val (ok, output) = runRootCommand("id")
+        rootGranted = ok
+        cachedMode = null
+        detectPrivilegeMode(forceRefresh = true, probeRoot = false)
+        ok to output
+    }
+
+    private fun checkRootAvailable(): Boolean {
+        if (!isSuBinaryPresent()) return false
+        return runRootCommand("id").first
     }
 
     fun runRootCommand(command: String): Pair<Boolean, String> {
@@ -57,7 +79,7 @@ class PrivilegeExecutor(private val context: Context) {
             val process = ProcessBuilder("su", "-c", command)
                 .redirectErrorStream(true)
                 .start()
-            val finished = process.waitFor(4, TimeUnit.SECONDS)
+            val finished = process.waitFor(5, TimeUnit.SECONDS)
             if (!finished) {
                 process.destroyForcibly()
                 return false to "Timeout"
@@ -67,6 +89,31 @@ class PrivilegeExecutor(private val context: Context) {
         } catch (e: Throwable) {
             false to (e.message ?: "Root tidak tersedia")
         }
+    }
+
+    /**
+     * Executes a shell command via Shizuku (preferred if granted) or Root (`su`).
+     */
+    fun runPrivilegedCommand(command: String): Pair<Boolean, String> {
+        if (ShizukuBridge.isGranted()) {
+            val res = ShizukuBridge.runCommand(command)
+            if (res.first) return res
+            // Fall through to root if root is also available
+            if (rootGranted) return runRootCommand(command)
+            return res
+        }
+        if (rootGranted) {
+            return runRootCommand(command)
+        }
+        return false to "Shizuku/Root belum aktif"
+    }
+
+    fun hasActivePrivilege(): Boolean = ShizukuBridge.isGranted() || rootGranted
+
+    private fun activeEngineLabel(): String = when {
+        ShizukuBridge.isGranted() -> "Shizuku"
+        rootGranted -> "Root"
+        else -> "Standar"
     }
 
     /**
@@ -120,24 +167,25 @@ class PrivilegeExecutor(private val context: Context) {
         deepSleep: Boolean,
         forceStop: Boolean
     ): ExecutionResult = withContext(Dispatchers.IO) {
-        val mode = detectPrivilegeMode()
+        detectPrivilegeMode()
         val commands = if (restrict) {
             buildDisableBackgroundCommands(packageName, blockBoot, deepSleep, forceStop)
         } else {
             buildEnableBackgroundCommands(packageName)
         }
 
-        if (mode == PrivilegeMode.ROOT) {
-            val joined = commands.lines().joinToString(" && ")
-            val (ok, output) = runRootCommand(joined)
+        if (hasActivePrivilege()) {
+            val engine = activeEngineLabel()
+            val joined = commands.lines().joinToString(" ; ")
+            val (ok, output) = runPrivilegedCommand(joined)
             if (ok) {
                 return@withContext ExecutionResult(
                     success = true,
-                    title = if (restrict) "Background Diblokir (Root)" else "Background Diizinkan (Root)",
+                    title = if (restrict) "Background Diblokir ($engine)" else "Background Diizinkan ($engine)",
                     message = if (restrict) {
-                        "RUN_IN_BACKGROUND, BOOT_COMPLETED & standby bucket dibatasi untuk $packageName."
+                        "RUN_IN_BACKGROUND, BOOT_COMPLETED & standby bucket dibatasi untuk $packageName via $engine."
                     } else {
-                        "Izin latar belakang & auto-start dipulihkan untuk $packageName."
+                        "Izin latar belakang & auto-start dipulihkan untuk $packageName via $engine."
                     },
                     adbCommand = commands,
                     targetPackage = packageName
@@ -145,8 +193,8 @@ class PrivilegeExecutor(private val context: Context) {
             } else {
                 return@withContext ExecutionResult(
                     success = false,
-                    title = "Gagal Eksekusi Root",
-                    message = output.ifBlank { "Perintah su ditolak. Anda bisa salin perintah ADB." },
+                    title = "Gagal Eksekusi $engine",
+                    message = output.ifBlank { "Perintah ditolak. Anda bisa salin perintah ADB." },
                     adbCommand = commands,
                     needsSystemSettingsFallback = true,
                     targetPackage = packageName
@@ -154,7 +202,7 @@ class PrivilegeExecutor(private val context: Context) {
             }
         }
 
-        // Standard / Shizuku-ready mode: immediately terminate background processes we can reach
+        // Standard mode: immediately terminate background processes we can reach
         if (restrict && forceStop) {
             runCatching {
                 val am = context.getSystemService(Context.ACTIVITY_SERVICE) as ActivityManager
@@ -166,7 +214,7 @@ class PrivilegeExecutor(private val context: Context) {
             success = true,
             title = if (restrict) "Aturan Background Guard Disimpan" else "Aturan Background Guard Dihapus",
             message = if (restrict) {
-                "Proses latar belakang dibersihkan & aturan disimpan. Gunakan Setelan Baterai → Terbatas atau perintah ADB/Shizuku untuk blokir permanen tingkat OS."
+                "Proses latar belakang dibersihkan & aturan disimpan. Aktifkan Shizuku/Root atau gunakan Baterai → Terbatas / ADB untuk blokir permanen tingkat OS."
             } else {
                 "Aplikasi dihapus dari daftar pembatasan Background Guard."
             },
@@ -177,14 +225,15 @@ class PrivilegeExecutor(private val context: Context) {
     }
 
     suspend fun forceStopApp(packageName: String): ExecutionResult = withContext(Dispatchers.IO) {
-        val mode = detectPrivilegeMode()
+        detectPrivilegeMode()
         val adbCmd = "am force-stop $packageName"
-        if (mode == PrivilegeMode.ROOT) {
-            val (ok, out) = runRootCommand(adbCmd)
+        if (hasActivePrivilege()) {
+            val engine = activeEngineLabel()
+            val (ok, out) = runPrivilegedCommand(adbCmd)
             return@withContext ExecutionResult(
                 success = ok,
-                title = if (ok) "Paksa Berhenti Berhasil" else "Gagal Paksa Berhenti",
-                message = if (ok) "$packageName dihentikan sepenuhnya via Root." else out,
+                title = if (ok) "Paksa Berhenti Berhasil ($engine)" else "Gagal Paksa Berhenti",
+                message = if (ok) "$packageName dihentikan sepenuhnya via $engine." else out,
                 adbCommand = adbCmd,
                 targetPackage = packageName
             )
@@ -196,7 +245,7 @@ class PrivilegeExecutor(private val context: Context) {
         ExecutionResult(
             success = true,
             title = "Proses Background Dihentikan",
-            message = "killBackgroundProcesses dikirim ke $packageName. Untuk Force Stop penuh tanpa root, buka Info Aplikasi.",
+            message = "killBackgroundProcesses dikirim ke $packageName. Aktifkan Shizuku/Root atau buka Info Aplikasi untuk Force Stop penuh.",
             adbCommand = adbCmd,
             needsSystemSettingsFallback = true,
             targetPackage = packageName
@@ -204,18 +253,20 @@ class PrivilegeExecutor(private val context: Context) {
     }
 
     suspend fun killProcessByPid(pid: Int, packageName: String): ExecutionResult = withContext(Dispatchers.IO) {
-        val mode = detectPrivilegeMode()
+        detectPrivilegeMode()
         val adbCmd = if (packageName.contains(".")) {
             "kill -9 $pid && am force-stop $packageName"
         } else {
             "kill -9 $pid"
         }
-        if (mode == PrivilegeMode.ROOT) {
-            val (ok, out) = runRootCommand("kill -9 $pid")
+        if (hasActivePrivilege()) {
+            val engine = activeEngineLabel()
+            val cmd = if (packageName.contains(".")) "am force-stop $packageName ; kill -9 $pid" else "kill -9 $pid"
+            val (ok, out) = runPrivilegedCommand(cmd)
             return@withContext ExecutionResult(
                 success = ok,
-                title = if (ok) "SIGKILL Terkirim (PID $pid)" else "SIGKILL Gagal",
-                message = if (ok) "Proses PID $pid berhasil dihentikan." else out,
+                title = if (ok) "Proses Dihentikan ($engine)" else "Gagal Menghentikan PID $pid",
+                message = if (ok) "Proses PID $pid berhasil dihentikan via $engine." else out,
                 adbCommand = adbCmd,
                 targetPackage = packageName
             )
@@ -229,7 +280,7 @@ class PrivilegeExecutor(private val context: Context) {
         ExecutionResult(
             success = true,
             title = "Sinyal Hentikan Dikirim",
-            message = "PID $pid memerlukan Root/Shizuku untuk SIGKILL langsung. Proses latar belakang paket telah dibersihkan.",
+            message = "PID $pid memerlukan Shizuku/Root untuk SIGKILL langsung. Proses latar belakang paket telah dibersihkan.",
             adbCommand = adbCmd,
             needsSystemSettingsFallback = packageName.contains("."),
             targetPackage = packageName
@@ -237,22 +288,23 @@ class PrivilegeExecutor(private val context: Context) {
     }
 
     suspend fun setAppDisabled(packageName: String, disable: Boolean): ExecutionResult = withContext(Dispatchers.IO) {
-        val mode = detectPrivilegeMode()
+        detectPrivilegeMode()
         val adbCmd = if (disable) "pm disable-user --user 0 $packageName" else "pm enable $packageName"
-        if (mode == PrivilegeMode.ROOT) {
-            val (ok, out) = runRootCommand(adbCmd)
+        if (hasActivePrivilege()) {
+            val engine = activeEngineLabel()
+            val (ok, out) = runPrivilegedCommand(adbCmd)
             return@withContext ExecutionResult(
                 success = ok,
-                title = if (ok) (if (disable) "Aplikasi Dibekukan" else "Aplikasi Diaktifkan") else "Operasi Gagal",
-                message = if (ok) "Status paket $packageName diperbarui via Root." else out,
+                title = if (ok) (if (disable) "Aplikasi Dibekukan ($engine)" else "Aplikasi Diaktifkan ($engine)") else "Operasi Gagal",
+                message = if (ok) "Status paket $packageName diperbarui via $engine." else out,
                 adbCommand = adbCmd,
                 targetPackage = packageName
             )
         }
         ExecutionResult(
             success = false,
-            title = "Perlu Root atau ADB/Shizuku",
-            message = "Membekukan paket secara langsung memerlukan Root/Shizuku atau halaman Info Aplikasi.",
+            title = "Perlu Shizuku atau Root",
+            message = "Membekukan paket secara langsung memerlukan Shizuku/Root atau halaman Info Aplikasi.",
             adbCommand = adbCmd,
             needsSystemSettingsFallback = true,
             targetPackage = packageName
@@ -260,14 +312,15 @@ class PrivilegeExecutor(private val context: Context) {
     }
 
     suspend fun clearAppCacheOrData(packageName: String): ExecutionResult = withContext(Dispatchers.IO) {
-        val mode = detectPrivilegeMode()
+        detectPrivilegeMode()
         val adbCmd = "pm clear $packageName"
-        if (mode == PrivilegeMode.ROOT) {
-            val (ok, out) = runRootCommand(adbCmd)
+        if (hasActivePrivilege()) {
+            val engine = activeEngineLabel()
+            val (ok, out) = runPrivilegedCommand(adbCmd)
             return@withContext ExecutionResult(
                 success = ok,
-                title = if (ok) "Data & Cache Dibersihkan" else "Gagal Membersihkan",
-                message = if (ok) "Cache & data $packageName dibersihkan via Root." else out,
+                title = if (ok) "Data & Cache Dibersihkan ($engine)" else "Gagal Membersihkan",
+                message = if (ok) "Cache & data $packageName dibersihkan via $engine." else out,
                 adbCommand = adbCmd,
                 targetPackage = packageName
             )
@@ -275,7 +328,7 @@ class PrivilegeExecutor(private val context: Context) {
         ExecutionResult(
             success = false,
             title = "Buka Setelan Penyimpanan",
-            message = "Android melindungi cache aplikasi lain tanpa Root. Gunakan Info Aplikasi → Penyimpanan atau perintah ADB.",
+            message = "Android melindungi cache aplikasi lain tanpa Shizuku/Root. Gunakan Info Aplikasi → Penyimpanan atau perintah ADB.",
             adbCommand = adbCmd,
             needsSystemSettingsFallback = true,
             targetPackage = packageName
@@ -284,23 +337,24 @@ class PrivilegeExecutor(private val context: Context) {
 
     suspend fun togglePermission(packageName: String, permissionName: String, grant: Boolean): ExecutionResult =
         withContext(Dispatchers.IO) {
-            val mode = detectPrivilegeMode()
+            detectPrivilegeMode()
             val verb = if (grant) "grant" else "revoke"
             val adbCmd = "pm $verb $packageName $permissionName"
-            if (mode == PrivilegeMode.ROOT) {
-                val (ok, out) = runRootCommand(adbCmd)
+            if (hasActivePrivilege()) {
+                val engine = activeEngineLabel()
+                val (ok, out) = runPrivilegedCommand(adbCmd)
                 return@withContext ExecutionResult(
                     success = ok,
-                    title = if (ok) (if (grant) "Izin Diberikan" else "Izin Dicabut") else "Gagal Mengubah Izin",
-                    message = if (ok) "$permissionName diperbarui untuk $packageName." else out,
+                    title = if (ok) (if (grant) "Izin Diberikan ($engine)" else "Izin Dicabut ($engine)") else "Gagal Mengubah Izin",
+                    message = if (ok) "$permissionName diperbarui untuk $packageName via $engine." else out,
                     adbCommand = adbCmd,
                     targetPackage = packageName
                 )
             }
             ExecutionResult(
                 success = false,
-                title = "Ubah Izin via Info Aplikasi / ADB",
-                message = "Buka Info Aplikasi → Izin atau jalankan perintah ADB untuk mengubah $permissionName.",
+                title = "Ubah Izin via Shizuku / Info Aplikasi",
+                message = "Aktifkan Shizuku/Root atau buka Info Aplikasi → Izin untuk mengubah $permissionName.",
                 adbCommand = adbCmd,
                 needsSystemSettingsFallback = true,
                 targetPackage = packageName

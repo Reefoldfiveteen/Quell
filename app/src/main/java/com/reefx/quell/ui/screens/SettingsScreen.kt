@@ -20,7 +20,10 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowRight
+import androidx.compose.material.icons.rounded.AdminPanelSettings
+import androidx.compose.material.icons.rounded.Bolt
 import androidx.compose.material.icons.rounded.Check
+import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.DeleteSweep
 import androidx.compose.material.icons.rounded.Language
 import androidx.compose.material.icons.rounded.LockOpen
@@ -28,6 +31,8 @@ import androidx.compose.material.icons.rounded.QueryStats
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -51,6 +56,8 @@ import com.reefx.quell.data.local.SizeUnit
 import com.reefx.quell.data.local.TempUnit
 import com.reefx.quell.data.local.ThemePreference
 import com.reefx.quell.data.local.UserSettings
+import com.reefx.quell.data.system.PrivilegeMode
+import com.reefx.quell.data.system.ShizukuStatus
 import com.reefx.quell.ui.FormatUtils
 import com.reefx.quell.ui.MainUiState
 import com.reefx.quell.ui.components.StatusPill
@@ -71,6 +78,9 @@ fun SettingsScreen(
     onSizeUnitChange: (SizeUnit) -> Unit,
     onShowSystemAppsChange: (Boolean) -> Unit,
     onAutoForceStopChange: (Boolean) -> Unit,
+    onRequestShizuku: () -> Unit,
+    onOpenShizuku: () -> Unit,
+    onRequestRoot: () -> Unit,
     onRescanPrivilege: () -> Unit,
     onOpenUsageAccess: () -> Unit,
     onClearLogs: () -> Unit
@@ -163,8 +173,27 @@ fun SettingsScreen(
             }
         }
 
-        // Privilege & Diagnostics
+        // Privilege & Diagnostics (Shizuku & Root)
         item(key = "privilege_diag") {
+            val shizukuStatusText = when (state.shizukuStatus) {
+                ShizukuStatus.GRANTED -> {
+                    val uidSuffix = if (state.shizukuUid >= 0) " (UID ${state.shizukuUid})" else ""
+                    s.shizukuStatusGranted + uidSuffix
+                }
+                ShizukuStatus.NEED_PERMISSION -> s.shizukuStatusNeedPerm
+                ShizukuStatus.NOT_RUNNING -> s.shizukuStatusNotRunning
+                ShizukuStatus.NOT_INSTALLED -> s.shizukuStatusNotInstalled
+            }
+            val shizukuButtonText = when (state.shizukuStatus) {
+                ShizukuStatus.GRANTED -> s.openShizukuButton
+                ShizukuStatus.NEED_PERMISSION -> s.requestShizukuButton
+                ShizukuStatus.NOT_RUNNING -> s.startShizukuButton
+                ShizukuStatus.NOT_INSTALLED -> s.installShizukuButton
+            }
+            val isPrivileged = state.privilegeMode == PrivilegeMode.SHIZUKU_GRANTED ||
+                state.privilegeMode == PrivilegeMode.ROOT
+            val badgeAccent = if (isPrivileged) sem.success else MaterialTheme.colorScheme.primary
+
             Surface(
                 shape = RoundedCornerShape(16.dp),
                 color = MaterialTheme.colorScheme.surface,
@@ -190,8 +219,84 @@ fun SettingsScreen(
                             )
                         }
                         Spacer(modifier = Modifier.width(8.dp))
-                        StatusPill(text = s.privilegeBadge(state.privilegeMode), accent = MaterialTheme.colorScheme.primary)
+                        StatusPill(text = s.privilegeBadge(state.privilegeMode), accent = badgeAccent)
                     }
+
+                    // Live Shizuku Status Strip
+                    Surface(
+                        shape = RoundedCornerShape(12.dp),
+                        color = MaterialTheme.colorScheme.surfaceContainerLow,
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 12.dp, vertical = 10.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            Icon(
+                                imageVector = if (state.shizukuStatus == ShizukuStatus.GRANTED) {
+                                    Icons.Rounded.CheckCircle
+                                } else {
+                                    Icons.Rounded.Bolt
+                                },
+                                contentDescription = "Shizuku",
+                                tint = if (state.shizukuStatus == ShizukuStatus.GRANTED) sem.success else MaterialTheme.colorScheme.primary,
+                                modifier = Modifier.size(20.dp)
+                            )
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text("Shizuku", style = MaterialTheme.typography.labelLarge)
+                                Text(
+                                    text = shizukuStatusText,
+                                    style = MaterialTheme.typography.labelSmall.copy(fontFamily = MonoFontFamily),
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                        }
+                    }
+
+                    // Primary Shizuku & Root Request Buttons
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Button(
+                            onClick = {
+                                if (state.shizukuStatus == ShizukuStatus.GRANTED) {
+                                    onOpenShizuku()
+                                } else {
+                                    onRequestShizuku()
+                                }
+                            },
+                            enabled = !state.isRequestingPrivilege,
+                            modifier = Modifier
+                                .weight(1f)
+                                .testTag("settings_request_shizuku_button")
+                        ) {
+                            Icon(Icons.Rounded.Bolt, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text(shizukuButtonText, maxLines = 1)
+                        }
+
+                        OutlinedButton(
+                            onClick = onRequestRoot,
+                            enabled = !state.isRequestingPrivilege,
+                            modifier = Modifier
+                                .weight(1f)
+                                .testTag("settings_request_root_button")
+                        ) {
+                            if (state.isRequestingPrivilege) {
+                                CircularProgressIndicator(
+                                    modifier = Modifier.size(15.dp),
+                                    strokeWidth = 2.dp
+                                )
+                            } else {
+                                Icon(Icons.Rounded.AdminPanelSettings, contentDescription = null, modifier = Modifier.size(16.dp))
+                            }
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text(s.requestRootButton, maxLines = 1)
+                        }
+                    }
+
+                    // Rescan & Usage Access Row
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         OutlinedButton(
                             onClick = onRescanPrivilege,

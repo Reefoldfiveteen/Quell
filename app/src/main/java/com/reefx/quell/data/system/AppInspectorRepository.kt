@@ -188,9 +188,9 @@ class AppInspectorRepository(
     ): List<ProcessItem> = withContext(Dispatchers.IO) {
         val mode = privilegeExecutor.detectPrivilegeMode()
 
-        // 1. Root mode: real Linux ps snapshot (GNOME System Monitor style)
-        if (mode == PrivilegeMode.ROOT) {
-            val (ok, output) = privilegeExecutor.runRootCommand("ps -A -o PID,USER,RSS,PCPU,STAT,NAME")
+        // 1. Privileged mode (Shizuku or Root): real Linux ps snapshot (GNOME System Monitor style)
+        if (mode == PrivilegeMode.SHIZUKU_GRANTED || mode == PrivilegeMode.ROOT) {
+            val (ok, output) = privilegeExecutor.runPrivilegedCommand("ps -A -o PID,USER,RSS,PCPU,STAT,NAME")
             if (ok && output.isNotBlank()) {
                 val parsed = output.lines().drop(1).mapNotNull { line ->
                     val cols = line.trim().split(Regex("\\s+"), limit = 6)

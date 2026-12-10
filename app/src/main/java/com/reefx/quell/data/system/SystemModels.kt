@@ -3,6 +3,7 @@ package com.reefx.quell.data.system
 import com.reefx.quell.data.local.BackgroundPolicyEntity
 
 enum class PrivilegeMode(val label: String, val badge: String) {
+    SHIZUKU_GRANTED("Shizuku Aktif", "SHIZUKU AKTIF"),
     ROOT("Akses Root (su)", "ROOT AKTIF"),
     SHIZUKU_INSTALLED("Shizuku Terdeteksi", "SHIZUKU READY"),
     STANDARD("Mode Standar Android", "STANDAR + ADB")

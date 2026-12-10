@@ -26,7 +26,8 @@ data class UserSettings(
     val tempUnit: TempUnit = TempUnit.CELSIUS,
     val sizeUnit: SizeUnit = SizeUnit.BINARY_MIB,
     val showSystemAppsByDefault: Boolean = false,
-    val autoForceStopOnRestrict: Boolean = true
+    val autoForceStopOnRestrict: Boolean = true,
+    val hasSeenPrivilegePrompt: Boolean = false
 )
 
 class UserPreferencesRepository(private val context: Context) {
@@ -38,6 +39,7 @@ class UserPreferencesRepository(private val context: Context) {
         val SIZE_UNIT = stringPreferencesKey("size_unit")
         val SHOW_SYSTEM = booleanPreferencesKey("show_system_apps")
         val AUTO_STOP = booleanPreferencesKey("auto_stop_on_restrict")
+        val SEEN_PRIV_PROMPT = booleanPreferencesKey("seen_privilege_prompt")
     }
 
     val settingsFlow: Flow<UserSettings> = context.dataStore.data.map { prefs ->
@@ -52,7 +54,8 @@ class UserPreferencesRepository(private val context: Context) {
             sizeUnit = runCatching { SizeUnit.valueOf(prefs[Keys.SIZE_UNIT] ?: SizeUnit.BINARY_MIB.name) }
                 .getOrDefault(SizeUnit.BINARY_MIB),
             showSystemAppsByDefault = prefs[Keys.SHOW_SYSTEM] ?: false,
-            autoForceStopOnRestrict = prefs[Keys.AUTO_STOP] ?: true
+            autoForceStopOnRestrict = prefs[Keys.AUTO_STOP] ?: true,
+            hasSeenPrivilegePrompt = prefs[Keys.SEEN_PRIV_PROMPT] ?: false
         )
     }
 
@@ -82,5 +85,9 @@ class UserPreferencesRepository(private val context: Context) {
 
     suspend fun setAutoForceStopOnRestrict(enabled: Boolean) {
         context.dataStore.edit { it[Keys.AUTO_STOP] = enabled }
+    }
+
+    suspend fun setHasSeenPrivilegePrompt(seen: Boolean) {
+        context.dataStore.edit { it[Keys.SEEN_PRIV_PROMPT] = seen }
     }
 }

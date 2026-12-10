@@ -63,6 +63,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.reefx.quell.R
 import com.reefx.quell.data.local.UserSettings
+import com.reefx.quell.data.system.PrivilegeMode
 import com.reefx.quell.data.system.ProcessItem
 import com.reefx.quell.ui.FormatUtils
 import com.reefx.quell.ui.MainUiState
@@ -83,7 +84,8 @@ fun MonitorScreen(
     onToggleSystemProcesses: () -> Unit,
     onRefreshProcesses: () -> Unit,
     onKillProcess: (ProcessItem) -> Unit,
-    onInspectPackage: (String) -> Unit
+    onInspectPackage: (String) -> Unit,
+    onOpenPrivilegePrompt: () -> Unit
 ) {
     val sem = LocalTelemetryColors.current
     val s = LocalAppStrings.current
@@ -151,10 +153,19 @@ fun MonitorScreen(
                             text = s.allUnlockedBadge,
                             accent = Color(0xFF00BAD4)
                         )
-                        StatusPill(
-                            text = s.privilegeBadge(state.privilegeMode),
-                            accent = Color(0xFFFF3B47)
-                        )
+                        val isPrivileged = state.privilegeMode == PrivilegeMode.SHIZUKU_GRANTED ||
+                            state.privilegeMode == PrivilegeMode.ROOT
+                        Box(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(8.dp))
+                                .clickable(onClick = onOpenPrivilegePrompt)
+                                .testTag("monitor_privilege_badge_button")
+                        ) {
+                            StatusPill(
+                                text = s.privilegeBadge(state.privilegeMode),
+                                accent = if (isPrivileged) sem.success else Color(0xFFFF3B47)
+                            )
+                        }
                     }
                     Row(
                         verticalAlignment = Alignment.CenterVertically,

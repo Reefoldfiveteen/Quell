@@ -185,6 +185,8 @@ data class AppStrings(
     val clearLogsDesc: String,
 
     // Privilege Modes & Messages
+    val privShizukuGrantedLabel: String,
+    val privShizukuGrantedBadge: String,
     val privRootLabel: String,
     val privRootBadge: String,
     val privShizukuLabel: String,
@@ -199,7 +201,31 @@ data class AppStrings(
     val sweepSuccessPrefix: String,
     val sweepSuccessSuffix: String,
     val shareApkFailedToast: String,
-    val clearSearchDesc: String
+    val clearSearchDesc: String,
+
+    // Shizuku & Root Access Prompt + Settings Controls
+    val privilegePromptTitle: String,
+    val privilegePromptDesc: String,
+    val requestShizukuButton: String,
+    val startShizukuButton: String,
+    val installShizukuButton: String,
+    val openShizukuButton: String,
+    val requestRootButton: String,
+    val continueStandardButton: String,
+    val shizukuStatusGranted: String,
+    val shizukuStatusNeedPerm: String,
+    val shizukuStatusNotRunning: String,
+    val shizukuStatusNotInstalled: String,
+    val rootStatusActive: String,
+    val rootStatusAvailable: String,
+    val rootStatusNotFound: String,
+    val shizukuGrantedToast: String,
+    val shizukuDeniedToast: String,
+    val shizukuRequestSentToast: String,
+    val shizukuNotRunningToast: String,
+    val shizukuNotInstalledToast: String,
+    val rootGrantedToast: String,
+    val rootDeniedToast: String
 ) {
     fun filterLabel(filter: AppFilter): String = when (filter) {
         AppFilter.ALL -> filterAll
@@ -236,18 +262,21 @@ data class AppStrings(
     }
 
     fun privilegeLabel(mode: PrivilegeMode): String = when (mode) {
+        PrivilegeMode.SHIZUKU_GRANTED -> privShizukuGrantedLabel
         PrivilegeMode.ROOT -> privRootLabel
         PrivilegeMode.SHIZUKU_INSTALLED -> privShizukuLabel
         PrivilegeMode.STANDARD -> privStandardLabel
     }
 
     fun privilegeBadge(mode: PrivilegeMode): String = when (mode) {
+        PrivilegeMode.SHIZUKU_GRANTED -> privShizukuGrantedBadge
         PrivilegeMode.ROOT -> privRootBadge
         PrivilegeMode.SHIZUKU_INSTALLED -> privShizukuBadge
         PrivilegeMode.STANDARD -> privStandardBadge
     }
 
     fun engineShort(mode: PrivilegeMode): String = when (mode) {
+        PrivilegeMode.SHIZUKU_GRANTED -> engineShizuku
         PrivilegeMode.ROOT -> engineRoot
         PrivilegeMode.SHIZUKU_INSTALLED -> engineShizuku
         PrivilegeMode.STANDARD -> engineStandard
@@ -426,10 +455,12 @@ val EnglishStrings = AppStrings(
     localLogsTitle = "Local Activity Log",
     emptyLogsHint = "No activity recorded yet. Process stops, background restrictions, and APK exports appear here.",
     clearLogsDesc = "Clear activity log",
+    privShizukuGrantedLabel = "Shizuku Access Granted",
+    privShizukuGrantedBadge = "SHIZUKU ACTIVE",
     privRootLabel = "Root Access (su)",
     privRootBadge = "ROOT ACTIVE",
-    privShizukuLabel = "Shizuku Detected",
-    privShizukuBadge = "SHIZUKU READY",
+    privShizukuLabel = "Shizuku Detected (Grant Required)",
+    privShizukuBadge = "SHIZUKU PENDING",
     privStandardLabel = "Standard Android Mode",
     privStandardBadge = "STANDARD + ADB",
     engineRoot = "Root",
@@ -440,7 +471,29 @@ val EnglishStrings = AppStrings(
     sweepSuccessPrefix = "Stopped background tasks for",
     sweepSuccessSuffix = "restricted apps.",
     shareApkFailedToast = "Unable to access APK file for sharing.",
-    clearSearchDesc = "Clear search"
+    clearSearchDesc = "Clear search",
+    privilegePromptTitle = "Grant Shizuku or Root Access",
+    privilegePromptDesc = "Quell uses Shizuku (recommended) or Root to force-stop processes, freeze apps, and enforce OS-level background auto-start blocking.",
+    requestShizukuButton = "Request Shizuku",
+    startShizukuButton = "Open Shizuku Service",
+    installShizukuButton = "Install Shizuku",
+    openShizukuButton = "Open Shizuku",
+    requestRootButton = "Request Root (su)",
+    continueStandardButton = "Continue in Standard Mode",
+    shizukuStatusGranted = "Authorized & active",
+    shizukuStatusNeedPerm = "Service running — tap to grant permission",
+    shizukuStatusNotRunning = "Installed, but Shizuku service is stopped",
+    shizukuStatusNotInstalled = "Not installed on this device",
+    rootStatusActive = "Superuser (su) access active",
+    rootStatusAvailable = "su binary detected — tap to request",
+    rootStatusNotFound = "No su binary detected",
+    shizukuGrantedToast = "Shizuku permission granted. Full background control enabled.",
+    shizukuDeniedToast = "Shizuku permission was denied.",
+    shizukuRequestSentToast = "Shizuku permission prompt sent.",
+    shizukuNotRunningToast = "Shizuku service is not running. Opening Shizuku app…",
+    shizukuNotInstalledToast = "Shizuku is not installed. Opening download page…",
+    rootGrantedToast = "Root (su) access granted.",
+    rootDeniedToast = "Root access was denied or unavailable on this device."
 )
 
 val IndonesianStrings = AppStrings(
@@ -582,10 +635,12 @@ val IndonesianStrings = AppStrings(
     localLogsTitle = "Log Aktivitas Lokal",
     emptyLogsHint = "Belum ada catatan aksi sistem. Semua penghentian proses, pembatasan background, dan ekspor APK akan tercatat di sini.",
     clearLogsDesc = "Bersihkan log aktivitas",
+    privShizukuGrantedLabel = "Akses Shizuku Aktif",
+    privShizukuGrantedBadge = "SHIZUKU AKTIF",
     privRootLabel = "Akses Root (su)",
     privRootBadge = "ROOT AKTIF",
-    privShizukuLabel = "Shizuku Terdeteksi",
-    privShizukuBadge = "SHIZUKU READY",
+    privShizukuLabel = "Shizuku Terdeteksi (Perlu Izin)",
+    privShizukuBadge = "IZIN SHIZUKU",
     privStandardLabel = "Mode Standar Android",
     privStandardBadge = "STANDAR + ADB",
     engineRoot = "Root",
@@ -596,7 +651,29 @@ val IndonesianStrings = AppStrings(
     sweepSuccessPrefix = "Berhasil menghentikan latar belakang",
     sweepSuccessSuffix = "aplikasi terbatas.",
     shareApkFailedToast = "APK tidak dapat diakses untuk dibagikan.",
-    clearSearchDesc = "Hapus pencarian"
+    clearSearchDesc = "Hapus pencarian",
+    privilegePromptTitle = "Aktifkan Akses Shizuku atau Root",
+    privilegePromptDesc = "Quell membutuhkan Shizuku (disarankan) atau Root agar dapat menghentikan proses, membekukan aplikasi, dan memblokir auto-start latar belakang di level sistem.",
+    requestShizukuButton = "Minta Izin Shizuku",
+    startShizukuButton = "Buka Layanan Shizuku",
+    installShizukuButton = "Pasang Shizuku",
+    openShizukuButton = "Buka Shizuku",
+    requestRootButton = "Minta Akses Root (su)",
+    continueStandardButton = "Lanjut Mode Standar",
+    shizukuStatusGranted = "Diizinkan & siap digunakan",
+    shizukuStatusNeedPerm = "Layanan aktif — ketuk untuk meminta izin",
+    shizukuStatusNotRunning = "Terpasang, tetapi layanan Shizuku belum berjalan",
+    shizukuStatusNotInstalled = "Belum terpasang di perangkat ini",
+    rootStatusActive = "Akses Superuser (su) aktif",
+    rootStatusAvailable = "Binary su terdeteksi — ketuk untuk meminta izin",
+    rootStatusNotFound = "Akses su tidak terdeteksi di perangkat",
+    shizukuGrantedToast = "Izin Shizuku disetujui. Kontrol latar belakang penuh aktif.",
+    shizukuDeniedToast = "Izin Shizuku ditolak.",
+    shizukuRequestSentToast = "Permintaan izin Shizuku dikirim.",
+    shizukuNotRunningToast = "Layanan Shizuku belum berjalan. Membuka aplikasi Shizuku…",
+    shizukuNotInstalledToast = "Shizuku belum terpasang. Membuka halaman unduhan…",
+    rootGrantedToast = "Akses Root (su) disetujui.",
+    rootDeniedToast = "Akses Root ditolak atau tidak tersedia di perangkat ini."
 )
 
 val SpanishStrings = EnglishStrings.copy(
