@@ -27,7 +27,11 @@ data class UserSettings(
     val sizeUnit: SizeUnit = SizeUnit.BINARY_MIB,
     val showSystemAppsByDefault: Boolean = false,
     val autoForceStopOnRestrict: Boolean = true,
-    val hasSeenPrivilegePrompt: Boolean = false
+    val hasSeenPrivilegePrompt: Boolean = false,
+    val guardServiceEnabled: Boolean = false,
+    val strictGuardMode: Boolean = true,
+    val semiFreezeMode: Boolean = true,
+    val guardWatchdogIntervalMin: Int = 0
 )
 
 class UserPreferencesRepository(private val context: Context) {
@@ -40,6 +44,10 @@ class UserPreferencesRepository(private val context: Context) {
         val SHOW_SYSTEM = booleanPreferencesKey("show_system_apps")
         val AUTO_STOP = booleanPreferencesKey("auto_stop_on_restrict")
         val SEEN_PRIV_PROMPT = booleanPreferencesKey("seen_privilege_prompt")
+        val GUARD_SERVICE = booleanPreferencesKey("guard_service_enabled")
+        val STRICT_GUARD = booleanPreferencesKey("strict_guard_mode")
+        val SEMI_FREEZE = booleanPreferencesKey("semi_freeze_mode")
+        val WATCHDOG_INTERVAL_MIN = intPreferencesKey("guard_watchdog_interval_min")
     }
 
     val settingsFlow: Flow<UserSettings> = context.dataStore.data.map { prefs ->
@@ -55,7 +63,11 @@ class UserPreferencesRepository(private val context: Context) {
                 .getOrDefault(SizeUnit.BINARY_MIB),
             showSystemAppsByDefault = prefs[Keys.SHOW_SYSTEM] ?: false,
             autoForceStopOnRestrict = prefs[Keys.AUTO_STOP] ?: true,
-            hasSeenPrivilegePrompt = prefs[Keys.SEEN_PRIV_PROMPT] ?: false
+            hasSeenPrivilegePrompt = prefs[Keys.SEEN_PRIV_PROMPT] ?: false,
+            guardServiceEnabled = prefs[Keys.GUARD_SERVICE] ?: false,
+            strictGuardMode = prefs[Keys.STRICT_GUARD] ?: true,
+            semiFreezeMode = prefs[Keys.SEMI_FREEZE] ?: true,
+            guardWatchdogIntervalMin = prefs[Keys.WATCHDOG_INTERVAL_MIN] ?: 0
         )
     }
 
@@ -89,5 +101,21 @@ class UserPreferencesRepository(private val context: Context) {
 
     suspend fun setHasSeenPrivilegePrompt(seen: Boolean) {
         context.dataStore.edit { it[Keys.SEEN_PRIV_PROMPT] = seen }
+    }
+
+    suspend fun setGuardServiceEnabled(enabled: Boolean) {
+        context.dataStore.edit { it[Keys.GUARD_SERVICE] = enabled }
+    }
+
+    suspend fun setStrictGuardMode(enabled: Boolean) {
+        context.dataStore.edit { it[Keys.STRICT_GUARD] = enabled }
+    }
+
+    suspend fun setSemiFreezeMode(enabled: Boolean) {
+        context.dataStore.edit { it[Keys.SEMI_FREEZE] = enabled }
+    }
+
+    suspend fun setGuardWatchdogIntervalMin(minutes: Int) {
+        context.dataStore.edit { it[Keys.WATCHDOG_INTERVAL_MIN] = minutes }
     }
 }

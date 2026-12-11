@@ -1,6 +1,6 @@
 package com.reefx.quell.ui.i18n
 
-val PortugueseStrings = EnglishStrings.copy(
+val PortugueseStrings: AppStrings by lazy { EnglishStrings.copy(
     navMonitor = "Monitor",
     navApps = "Apps",
     navGuard = "Guarda BG",
@@ -102,9 +102,9 @@ val PortugueseStrings = EnglishStrings.copy(
     showSystemDefaultTitle = "Mostrar apps do sistema por padrão",
     localLogsTitle = "Registro local de atividades",
     logsClearedToast = "Registro limpo."
-)
+) }
 
-val RussianStrings = EnglishStrings.copy(
+val RussianStrings: AppStrings by lazy { EnglishStrings.copy(
     navMonitor = "Монитор",
     navApps = "Прил.",
     navGuard = "Фон",
@@ -206,9 +206,9 @@ val RussianStrings = EnglishStrings.copy(
     showSystemDefaultTitle = "Показывать системные приложения",
     localLogsTitle = "Журнал действий",
     logsClearedToast = "Журнал очищен."
-)
+) }
 
-val ChineseStrings = EnglishStrings.copy(
+val ChineseStrings: AppStrings by lazy { EnglishStrings.copy(
     navMonitor = "监控",
     navApps = "应用",
     navGuard = "后台限制",
@@ -311,9 +311,9 @@ val ChineseStrings = EnglishStrings.copy(
     showSystemDefaultTitle = "默认显示系统应用",
     localLogsTitle = "本地操作日志",
     logsClearedToast = "日志已清空。"
-)
+) }
 
-val JapaneseStrings = EnglishStrings.copy(
+val JapaneseStrings: AppStrings by lazy { EnglishStrings.copy(
     navMonitor = "モニター",
     navApps = "アプリ",
     navGuard = "BG保護",
@@ -415,9 +415,9 @@ val JapaneseStrings = EnglishStrings.copy(
     showSystemDefaultTitle = "システムアプリを標準表示",
     localLogsTitle = "ローカル実行ログ",
     logsClearedToast = "ログを消去しました。"
-)
+) }
 
-val ArabicStrings = EnglishStrings.copy(
+val ArabicStrings: AppStrings by lazy { EnglishStrings.copy(
     navMonitor = "المراقب",
     navApps = "التطبيقات",
     navGuard = "الحماية",
@@ -519,4 +519,4 @@ val ArabicStrings = EnglishStrings.copy(
     showSystemDefaultTitle = "عرض تطبيقات النظام افتراضياً",
     localLogsTitle = "سجل النشاط المحلي",
     logsClearedToast = "تم مسح السجل."
-)
+) }

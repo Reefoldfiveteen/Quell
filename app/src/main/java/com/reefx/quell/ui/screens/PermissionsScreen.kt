@@ -5,6 +5,7 @@ import androidx.compose.foundation.basicMarquee
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -19,8 +20,7 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.rounded.Security
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
@@ -35,6 +35,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.reefx.quell.data.system.AppPermissionDetail
+import com.reefx.quell.data.system.AppPermissionMatch
 import com.reefx.quell.data.system.ManagedAppInfo
 import com.reefx.quell.data.system.PermissionCategory
 import com.reefx.quell.ui.MainUiState
@@ -44,11 +45,7 @@ import com.reefx.quell.ui.components.StatusPill
 import com.reefx.quell.ui.i18n.LocalAppStrings
 import com.reefx.quell.ui.theme.LocalTelemetryColors
 import com.reefx.quell.ui.theme.MonoFontFamily
-
-private data class AppPermissionMatch(
-    val app: ManagedAppInfo,
-    val matchingPermissions: List<AppPermissionDetail>
-)
+import com.reefx.quell.ui.theme.QuellIcons
 
 @Composable
 fun PermissionsScreen(
@@ -61,17 +58,21 @@ fun PermissionsScreen(
     val sem = LocalTelemetryColors.current
     val s = LocalAppStrings.current
 
-    val matchedApps = remember(state.apps, state.selectedPermissionCategory, state.permissionStatusFilter) {
-        state.apps.mapNotNull { app ->
-            val perms = app.permissions.filter { p ->
-                p.category == state.selectedPermissionCategory && when (state.permissionStatusFilter) {
-                    PermissionStatusFilter.ALL -> true
-                    PermissionStatusFilter.GRANTED -> p.isGranted
-                    PermissionStatusFilter.DENIED -> !p.isGranted
+    val matchedApps = remember(state.permissionMatches, state.permissionStatusFilter) {
+        if (state.permissionStatusFilter == PermissionStatusFilter.ALL) {
+            state.permissionMatches
+        } else {
+            state.permissionMatches.mapNotNull { match ->
+                val perms = match.matchingPermissions.filter { p ->
+                    when (state.permissionStatusFilter) {
+                        PermissionStatusFilter.ALL -> true
+                        PermissionStatusFilter.GRANTED -> p.isGranted
+                        PermissionStatusFilter.DENIED -> !p.isGranted
+                    }
                 }
+                if (perms.isEmpty()) null else AppPermissionMatch(match.app, perms)
             }
-            if (perms.isEmpty()) null else AppPermissionMatch(app, perms)
-        }.sortedByDescending { match -> match.matchingPermissions.count { it.isGranted } }
+        }
     }
 
     Column(modifier = Modifier.fillMaxSize()) {
@@ -83,7 +84,7 @@ fun PermissionsScreen(
         ) {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Icon(
-                    imageVector = Icons.Rounded.Security,
+                    imageVector = QuellIcons.Security,
                     contentDescription = s.permissionsTitle,
                     tint = MaterialTheme.colorScheme.secondary,
                     modifier = Modifier.size(22.dp)
@@ -131,7 +132,14 @@ fun PermissionsScreen(
             }
         }
 
-        if (matchedApps.isEmpty()) {
+        if (state.isLoadingPermissions) {
+            Box(
+                modifier = Modifier.fillMaxSize(),
+                contentAlignment = Alignment.Center
+            ) {
+                CircularProgressIndicator()
+            }
+        } else if (matchedApps.isEmpty()) {
             Surface(
                 shape = RoundedCornerShape(16.dp),
                 color = MaterialTheme.colorScheme.surfaceContainerLow,

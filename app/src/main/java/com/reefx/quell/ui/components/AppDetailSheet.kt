@@ -18,20 +18,12 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.rounded.OpenInNew
-import androidx.compose.material.icons.rounded.AcUnit
-import androidx.compose.material.icons.rounded.Block
-import androidx.compose.material.icons.rounded.CleaningServices
-import androidx.compose.material.icons.rounded.DeleteOutline
-import androidx.compose.material.icons.rounded.Download
-import androidx.compose.material.icons.rounded.Security
 import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material.icons.rounded.Share
-import androidx.compose.material.icons.rounded.StopCircle
-import androidx.compose.material.icons.rounded.Terminal
 import androidx.compose.material3.AssistChip
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.HorizontalDivider
@@ -56,12 +48,14 @@ import com.reefx.quell.ui.FormatUtils
 import com.reefx.quell.ui.i18n.LocalAppStrings
 import com.reefx.quell.ui.theme.LocalTelemetryColors
 import com.reefx.quell.ui.theme.MonoFontFamily
+import com.reefx.quell.ui.theme.QuellIcons
 
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
 fun AppDetailSheet(
     app: ManagedAppInfo,
     sizeUnit: SizeUnit,
+    isLoadingDetail: Boolean = false,
     onDismiss: () -> Unit,
     onToggleBackgroundRestrict: (Boolean) -> Unit,
     onShowAdbCommand: () -> Unit,
@@ -130,6 +124,9 @@ fun AppDetailSheet(
                             text = if (app.isSystemApp) s.systemPill else s.userPill,
                             accent = if (app.isSystemApp) sem.warning else sem.success
                         )
+                        if (!app.isEnabled) {
+                            StatusPill(text = s.frozenPill, accent = MaterialTheme.colorScheme.primary)
+                        }
                         if (app.hasBootAutoStart) {
                             StatusPill(text = s.bootAutoStartPill, accent = sem.danger)
                         }
@@ -166,7 +163,7 @@ fun AppDetailSheet(
                             modifier = Modifier.weight(1f)
                         ) {
                             Icon(
-                                imageVector = Icons.Rounded.Block,
+                                imageVector = QuellIcons.Block,
                                 contentDescription = null,
                                 tint = if (app.isBackgroundRestricted) sem.danger else MaterialTheme.colorScheme.primary,
                                 modifier = Modifier.size(22.dp)
@@ -203,7 +200,7 @@ fun AppDetailSheet(
                                 .weight(1f)
                                 .testTag("detail_adb_cmd_button")
                         ) {
-                            Icon(Icons.Rounded.Terminal, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Icon(QuellIcons.Terminal, contentDescription = null, modifier = Modifier.size(16.dp))
                             Spacer(modifier = Modifier.width(6.dp))
                             Text(s.adbCommandButton, maxLines = 1)
                         }
@@ -229,9 +226,10 @@ fun AppDetailSheet(
             ) {
                 FilledTonalButton(
                     onClick = onLaunchApp,
+                    enabled = app.isEnabled,
                     modifier = Modifier.testTag("detail_launch_button")
                 ) {
-                    Icon(Icons.AutoMirrored.Rounded.OpenInNew, contentDescription = null, modifier = Modifier.size(16.dp))
+                    Icon(QuellIcons.OpenInNew, contentDescription = null, modifier = Modifier.size(16.dp))
                     Spacer(modifier = Modifier.width(6.dp))
                     Text(s.launchAppButton)
                 }
@@ -243,7 +241,7 @@ fun AppDetailSheet(
                     ),
                     modifier = Modifier.testTag("detail_force_stop_button")
                 ) {
-                    Icon(Icons.Rounded.StopCircle, contentDescription = null, modifier = Modifier.size(16.dp))
+                    Icon(QuellIcons.StopCircle, contentDescription = null, modifier = Modifier.size(16.dp))
                     Spacer(modifier = Modifier.width(6.dp))
                     Text(s.forceStopButton)
                 }
@@ -251,7 +249,7 @@ fun AppDetailSheet(
                     onClick = onExportApk,
                     modifier = Modifier.testTag("detail_export_apk_button")
                 ) {
-                    Icon(Icons.Rounded.Download, contentDescription = null, modifier = Modifier.size(16.dp))
+                    Icon(QuellIcons.Download, contentDescription = null, modifier = Modifier.size(16.dp))
                     Spacer(modifier = Modifier.width(6.dp))
                     Text(s.exportApkButton)
                 }
@@ -263,19 +261,30 @@ fun AppDetailSheet(
                     Spacer(modifier = Modifier.width(6.dp))
                     Text(s.shareApkButton)
                 }
-                OutlinedButton(
-                    onClick = onToggleDisable,
-                    modifier = Modifier.testTag("detail_freeze_button")
-                ) {
-                    Icon(Icons.Rounded.AcUnit, contentDescription = null, modifier = Modifier.size(16.dp))
-                    Spacer(modifier = Modifier.width(6.dp))
-                    Text(if (app.isEnabled) s.freezeAppButton else s.enableAppButton)
+                if (app.isEnabled) {
+                    OutlinedButton(
+                        onClick = onToggleDisable,
+                        modifier = Modifier.testTag("detail_freeze_button")
+                    ) {
+                        Icon(QuellIcons.AcUnit, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text(s.freezeAppButton)
+                    }
+                } else {
+                    Button(
+                        onClick = onToggleDisable,
+                        modifier = Modifier.testTag("detail_unfreeze_button")
+                    ) {
+                        Icon(QuellIcons.WbSunny, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text(s.enableAppButton)
+                    }
                 }
                 OutlinedButton(
                     onClick = onClearCache,
                     modifier = Modifier.testTag("detail_clear_cache_button")
                 ) {
-                    Icon(Icons.Rounded.CleaningServices, contentDescription = null, modifier = Modifier.size(16.dp))
+                    Icon(QuellIcons.CleaningServices, contentDescription = null, modifier = Modifier.size(16.dp))
                     Spacer(modifier = Modifier.width(6.dp))
                     Text(s.clearCacheButton)
                 }
@@ -285,7 +294,7 @@ fun AppDetailSheet(
                         modifier = Modifier.testTag("detail_uninstall_button")
                     ) {
                         Icon(
-                            Icons.Rounded.DeleteOutline,
+                            QuellIcons.DeleteOutline,
                             contentDescription = null,
                             tint = sem.danger,
                             modifier = Modifier.size(16.dp)
@@ -318,13 +327,21 @@ fun AppDetailSheet(
                     MetadataRow(s.metaSdk, "API ${app.targetSdk} / API ${app.minSdk}")
                     MetadataRow(s.metaUid, app.uid.toString())
                     MetadataRow(s.metaInstallSource, app.installSource)
-                    MetadataRow(s.metaCurrentState, if (app.isStopped) s.metaStateStopped else s.metaStateActive)
+                    MetadataRow(
+                        s.metaCurrentState,
+                        when {
+                            !app.isEnabled -> s.frozenPill
+                            app.isStopped -> s.metaStateStopped
+                            else -> s.metaStateActive
+                        }
+                    )
                     MetadataRow(s.metaLastUpdated, FormatUtils.formatDateTime(app.lastUpdateTime))
-                    MetadataRow("SHA-256", app.sha256Signature)
+                    MetadataRow("SHA-256", app.sha256Signature.ifBlank { if (isLoadingDetail) "…" else "—" })
                 }
             }
 
             // Permissions Breakdown
+            val totalPermCount = maxOf(app.permissionCount, app.permissions.size)
             Row(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.SpaceBetween,
@@ -332,20 +349,29 @@ fun AppDetailSheet(
             ) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Icon(
-                        imageVector = Icons.Rounded.Security,
+                        imageVector = QuellIcons.Security,
                         contentDescription = null,
                         tint = MaterialTheme.colorScheme.secondary,
                         modifier = Modifier.size(18.dp)
                     )
                     Spacer(modifier = Modifier.width(8.dp))
                     Text(
-                        text = "${s.appPermissionsTitle} (${app.grantedPermissionCount}/${app.permissions.size})",
+                        text = "${s.appPermissionsTitle} (${app.grantedPermissionCount}/$totalPermCount)",
                         style = MaterialTheme.typography.titleMedium
                     )
                 }
             }
 
-            if (app.permissions.isEmpty()) {
+            if (isLoadingDetail && app.permissions.isEmpty()) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(vertical = 8.dp),
+                    horizontalArrangement = Arrangement.Center
+                ) {
+                    CircularProgressIndicator(modifier = Modifier.size(22.dp), strokeWidth = 2.dp)
+                }
+            } else if (app.permissions.isEmpty()) {
                 Text(
                     text = s.noSpecialPermissions,
                     style = MaterialTheme.typography.bodySmall,

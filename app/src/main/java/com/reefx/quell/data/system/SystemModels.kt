@@ -81,6 +81,11 @@ data class AppPermissionDetail(
     val isGranted: Boolean
 )
 
+data class AppPermissionMatch(
+    val app: ManagedAppInfo,
+    val matchingPermissions: List<AppPermissionDetail>
+)
+
 data class ManagedAppInfo(
     val packageName: String,
     val appLabel: String,
@@ -99,15 +104,14 @@ data class ManagedAppInfo(
     val installSource: String,
     val firstInstallTime: Long,
     val lastUpdateTime: Long,
-    val sha256Signature: String,
-    val permissions: List<AppPermissionDetail>,
+    val permissionCount: Int = 0,
+    val grantedPermissionCount: Int = 0,
+    val sha256Signature: String = "",
+    val permissions: List<AppPermissionDetail> = emptyList(),
     val backgroundPolicy: BackgroundPolicyEntity? = null
 ) {
     val isBackgroundRestricted: Boolean
         get() = backgroundPolicy?.restrictBackground == true
-
-    val grantedPermissionCount: Int
-        get() = permissions.count { it.isGranted }
 }
 
 data class ExecutionResult(

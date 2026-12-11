@@ -23,8 +23,6 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.rounded.Sort
-import androidx.compose.material.icons.rounded.Block
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Refresh
@@ -62,6 +60,7 @@ import com.reefx.quell.ui.components.StatusPill
 import com.reefx.quell.ui.i18n.LocalAppStrings
 import com.reefx.quell.ui.theme.LocalTelemetryColors
 import com.reefx.quell.ui.theme.MonoFontFamily
+import com.reefx.quell.ui.theme.QuellIcons
 
 @Composable
 fun AppsScreen(
@@ -90,6 +89,7 @@ fun AppsScreen(
                 AppFilter.SYSTEM -> app.isSystemApp
                 AppFilter.AUTO_START -> app.hasBootAutoStart
                 AppFilter.RESTRICTED -> app.isBackgroundRestricted
+                AppFilter.FROZEN -> !app.isEnabled
             }
             val queryMatch = q.isEmpty() ||
                 app.appLabel.lowercase().contains(q) ||
@@ -132,7 +132,7 @@ fun AppsScreen(
                             onClick = { sortMenuOpen = true },
                             modifier = Modifier.testTag("apps_sort_button")
                         ) {
-                            Icon(Icons.AutoMirrored.Rounded.Sort, contentDescription = s.sortAppsDesc)
+                            Icon(QuellIcons.Sort, contentDescription = s.sortAppsDesc)
                         }
                         DropdownMenu(
                             expanded = sortMenuOpen,
@@ -222,7 +222,7 @@ fun AppsScreen(
                                 contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
                                 modifier = Modifier.testTag("batch_block_bg_button")
                             ) {
-                                Icon(Icons.Rounded.Block, contentDescription = null, modifier = Modifier.size(16.dp))
+                                Icon(QuellIcons.Block, contentDescription = null, modifier = Modifier.size(16.dp))
                                 Spacer(modifier = Modifier.width(6.dp))
                                 Text(s.blockBgAction)
                             }
@@ -354,6 +354,9 @@ private fun AppItemCard(
                         text = "API ${app.targetSdk}",
                         accent = MaterialTheme.colorScheme.secondary
                     )
+                    if (!app.isEnabled) {
+                        StatusPill(text = s.frozenPill, accent = MaterialTheme.colorScheme.primary)
+                    }
                     if (app.hasBootAutoStart) {
                         StatusPill(text = s.filterAutoStart, accent = sem.warning)
                     }
@@ -368,7 +371,7 @@ private fun AppItemCard(
                 modifier = Modifier.testTag("quick_bg_block_${app.packageName}")
             ) {
                 Icon(
-                    imageVector = Icons.Rounded.Block,
+                    imageVector = QuellIcons.Block,
                     contentDescription = "${s.disableBgStartTitle}: ${app.appLabel}",
                     tint = if (app.isBackgroundRestricted) sem.danger else MaterialTheme.colorScheme.onSurfaceVariant
                 )

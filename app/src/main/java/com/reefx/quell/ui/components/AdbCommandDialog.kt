@@ -20,10 +20,8 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.rounded.ContentCopy
-import androidx.compose.material.icons.rounded.SettingsApplications
+import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material.icons.rounded.Share
-import androidx.compose.material.icons.rounded.Terminal
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.FilledTonalButton
@@ -41,6 +39,7 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.unit.dp
 import com.reefx.quell.ui.i18n.LocalAppStrings
 import com.reefx.quell.ui.theme.MonoFontFamily
+import com.reefx.quell.ui.theme.QuellIcons
 
 data class CommandSheetState(
     val title: String,
@@ -63,7 +62,7 @@ fun AdbCommandDialog(
         onDismissRequest = onDismiss,
         icon = {
             Icon(
-                imageVector = Icons.Rounded.Terminal,
+                imageVector = QuellIcons.Terminal,
                 contentDescription = "Perintah Shell ADB atau Shizuku",
                 tint = MaterialTheme.colorScheme.primary
             )
@@ -114,7 +113,7 @@ fun AdbCommandDialog(
                             .testTag("copy_adb_command_button")
                     ) {
                         Icon(
-                            imageVector = Icons.Rounded.ContentCopy,
+                            imageVector = QuellIcons.ContentCopy,
                             contentDescription = null,
                             modifier = Modifier.size(16.dp)
                         )
@@ -153,7 +152,7 @@ fun AdbCommandDialog(
                             .testTag("open_system_battery_settings_button")
                     ) {
                         Icon(
-                            imageVector = Icons.Rounded.SettingsApplications,
+                            imageVector = Icons.Rounded.Settings,
                             contentDescription = null,
                             modifier = Modifier.size(18.dp)
                         )

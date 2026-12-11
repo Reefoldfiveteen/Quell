@@ -18,14 +18,12 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.rounded.CleaningServices
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Search
-import androidx.compose.material.icons.rounded.Shield
-import androidx.compose.material.icons.rounded.Terminal
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FilterChip
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -42,31 +40,49 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import com.reefx.quell.data.local.UserSettings
 import com.reefx.quell.data.system.ManagedAppInfo
 import com.reefx.quell.data.system.PrivilegeMode
 import com.reefx.quell.ui.MainUiState
 import com.reefx.quell.ui.components.AppIconImage
+import com.reefx.quell.ui.components.LockdownControlCard
 import com.reefx.quell.ui.components.StatusPill
 import com.reefx.quell.ui.i18n.LocalAppStrings
 import com.reefx.quell.ui.theme.LocalTelemetryColors
 import com.reefx.quell.ui.theme.MonoFontFamily
+import com.reefx.quell.ui.theme.QuellIcons
 
 @Composable
 fun BackgroundGuardScreen(
     state: MainUiState,
+    settings: UserSettings,
     onQueryChange: (String) -> Unit,
     onToggleOnlyAutoStart: () -> Unit,
     onToggleAppRestriction: (ManagedAppInfo, Boolean) -> Unit,
+    onToggleGuardService: (Boolean) -> Unit,
+    onToggleSemiFreeze: (Boolean) -> Unit,
+    onWatchdogIntervalChange: (Int) -> Unit,
+    onToggleStrictGuard: (Boolean) -> Unit,
     onSweepAllRestricted: () -> Unit,
     onOpenBatchAdbScript: () -> Unit,
     onShowAppAdbCommand: (ManagedAppInfo) -> Unit,
-    onInspectApp: (ManagedAppInfo) -> Unit
+    onInspectApp: (ManagedAppInfo) -> Unit,
+    onToggleLockdownMaster: (Boolean) -> Unit,
+    onOpenLockdownSelector: () -> Unit,
+    onOpenLockdownDisplay: () -> Unit,
+    onRequestExitLockdown: () -> Unit
 ) {
     val sem = LocalTelemetryColors.current
     val s = LocalAppStrings.current
 
     val restrictedCount = remember(state.apps) { state.apps.count { it.isBackgroundRestricted } }
     val autoStartCount = remember(state.apps) { state.apps.count { it.hasBootAutoStart } }
+    val eligibleUserAppsCount = remember(state.apps, state.lockdown.safeListPackages) {
+        state.apps.count { !it.isSystemApp && !state.lockdown.safeListPackages.contains(it.packageName) }
+    }
+    val runningPackages = remember(state.processes) {
+        state.processes.asSequence().filter { !it.isLinuxRawProcess }.map { it.packageName }.toSet()
+    }
 
     val visibleApps = remember(state.apps, state.guardQuery, state.guardShowOnlyAutoStart) {
         val q = state.guardQuery.trim().lowercase()
@@ -113,14 +129,22 @@ fun BackgroundGuardScreen(
                     ) {
                         Row(verticalAlignment = Alignment.CenterVertically) {
                             Icon(
-                                imageVector = Icons.Rounded.Shield,
+                                imageVector = QuellIcons.Shield,
                                 contentDescription = "Background Guard",
                                 tint = MaterialTheme.colorScheme.primary,
                                 modifier = Modifier.size(24.dp)
                             )
                             Spacer(modifier = Modifier.width(8.dp))
-                            Column {
-                                Text(s.bgGuardTitle, style = MaterialTheme.typography.titleLarge)
+                            Column(modifier = Modifier.weight(1f)) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    Text(s.bgGuardTitle, style = MaterialTheme.typography.titleLarge)
+                                    if (state.isGuardServiceRunning) {
+                                        StatusPill(text = s.guardWatchdogRunningPill, accent = sem.success)
+                                    }
+                                }
                                 Text(
                                     text = s.bgGuardSubtitle,
                                     style = MaterialTheme.typography.bodySmall,
@@ -155,6 +179,109 @@ fun BackgroundGuardScreen(
                         )
                     }
 
+                    // Semi-Freeze, Keep-Alive Service, Zero-CPU Watchdog Mode & Strict Mode
+                    Surface(
+                        shape = RoundedCornerShape(14.dp),
+                        color = MaterialTheme.colorScheme.surfaceContainerLow
+                    ) {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 12.dp, vertical = 10.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween
+                            ) {
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(s.semiFreezeTitle, style = MaterialTheme.typography.titleSmall)
+                                    Text(
+                                        text = s.semiFreezeDesc,
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                }
+                                Spacer(modifier = Modifier.width(8.dp))
+                                Switch(
+                                    checked = settings.semiFreezeMode,
+                                    onCheckedChange = onToggleSemiFreeze,
+                                    modifier = Modifier.testTag("guard_semi_freeze_switch")
+                                )
+                            }
+
+                            HorizontalDivider(color = sem.cardBorder)
+
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween
+                            ) {
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(s.guardWatchdogTitle, style = MaterialTheme.typography.titleSmall)
+                                    Text(
+                                        text = s.guardWatchdogDesc,
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                }
+                                Spacer(modifier = Modifier.width(8.dp))
+                                Switch(
+                                    checked = settings.guardServiceEnabled || state.isGuardServiceRunning,
+                                    onCheckedChange = onToggleGuardService,
+                                    modifier = Modifier.testTag("guard_watchdog_switch")
+                                )
+                            }
+
+                            // Zero-CPU Event-Only vs Optional Low-Frequency Watchdog Mode
+                            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                Text(
+                                    text = s.watchdogCpuModeTitle,
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    listOf(
+                                        0 to s.watchdogEventOnlyChip,
+                                        5 to s.watchdogEvery5mChip,
+                                        15 to s.watchdogEvery15mChip
+                                    ).forEach { (mins, label) ->
+                                        FilterChip(
+                                            selected = settings.guardWatchdogIntervalMin == mins,
+                                            onClick = { onWatchdogIntervalChange(mins) },
+                                            label = { Text(label, maxLines = 1) },
+                                            modifier = Modifier.testTag("watchdog_mode_${mins}m_chip")
+                                        )
+                                    }
+                                }
+                            }
+
+                            HorizontalDivider(color = sem.cardBorder)
+
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween
+                            ) {
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(s.strictGuardTitle, style = MaterialTheme.typography.titleSmall)
+                                    Text(
+                                        text = s.strictGuardDesc,
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                }
+                                Spacer(modifier = Modifier.width(8.dp))
+                                Switch(
+                                    checked = settings.strictGuardMode,
+                                    onCheckedChange = onToggleStrictGuard,
+                                    modifier = Modifier.testTag("guard_strict_mode_switch")
+                                )
+                            }
+                        }
+                    }
+
                     // Primary Guard Actions
                     Row(
                         modifier = Modifier.fillMaxWidth(),
@@ -174,7 +301,7 @@ fun BackgroundGuardScreen(
                                     color = MaterialTheme.colorScheme.onPrimary
                                 )
                             } else {
-                                Icon(Icons.Rounded.CleaningServices, contentDescription = null, modifier = Modifier.size(16.dp))
+                                Icon(QuellIcons.CleaningServices, contentDescription = null, modifier = Modifier.size(16.dp))
                             }
                             Spacer(modifier = Modifier.width(6.dp))
                             Text(s.sweepRestrictedButton, maxLines = 1)
@@ -186,7 +313,7 @@ fun BackgroundGuardScreen(
                                 .weight(1f)
                                 .testTag("batch_adb_script_button")
                         ) {
-                            Icon(Icons.Rounded.Terminal, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Icon(QuellIcons.Terminal, contentDescription = null, modifier = Modifier.size(16.dp))
                             Spacer(modifier = Modifier.width(6.dp))
                             Text(s.adbScriptButton, maxLines = 1)
                         }
@@ -201,6 +328,19 @@ fun BackgroundGuardScreen(
                     }
                 }
             }
+        }
+
+        // Quell Lockdown Mode (Whitelist Default-Deny) Card
+        item(key = "guard_lockdown_card") {
+            LockdownControlCard(
+                lockdown = state.lockdown,
+                userAppsCount = eligibleUserAppsCount,
+                tagPrefix = "guard",
+                onToggleMaster = onToggleLockdownMaster,
+                onOpenSelector = onOpenLockdownSelector,
+                onOpenLockdownDisplay = onOpenLockdownDisplay,
+                onRequestExitLockdown = onRequestExitLockdown
+            )
         }
 
         // Search + Auto-Start Only Filter
@@ -240,6 +380,8 @@ fun BackgroundGuardScreen(
         items(items = visibleApps, key = { it.packageName }) { app ->
             BackgroundGuardAppCard(
                 app = app,
+                isRunningNow = runningPackages.contains(app.packageName),
+                semiFreezeActive = settings.semiFreezeMode && app.isBackgroundRestricted,
                 onToggleRestrict = { checked -> onToggleAppRestriction(app, checked) },
                 onShowAdb = { onShowAppAdbCommand(app) },
                 onInspect = { onInspectApp(app) }
@@ -285,6 +427,8 @@ private fun GuardMetricBox(
 @Composable
 private fun BackgroundGuardAppCard(
     app: ManagedAppInfo,
+    isRunningNow: Boolean,
+    semiFreezeActive: Boolean,
     onToggleRestrict: (Boolean) -> Unit,
     onShowAdb: () -> Unit,
     onInspect: () -> Unit
@@ -335,12 +479,18 @@ private fun BackgroundGuardAppCard(
                 )
                 Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                     if (app.isBackgroundRestricted) {
-                        StatusPill(text = s.bgBlockedPill, accent = sem.danger)
+                        StatusPill(
+                            text = if (isRunningNow) s.bgRunningNowPill else s.bgStoppedPill,
+                            accent = if (isRunningNow) sem.warning else sem.success
+                        )
+                        if (semiFreezeActive) {
+                            StatusPill(text = s.semiFreezePill, accent = MaterialTheme.colorScheme.primary)
+                        }
+                    } else if (isRunningNow) {
+                        StatusPill(text = s.bgRunningNowPill, accent = sem.warning)
                     }
                     if (app.hasBootAutoStart) {
-                        StatusPill(text = "BOOT_COMPLETED", accent = sem.warning)
-                    } else if (app.hasBackgroundPermissions) {
-                        StatusPill(text = "Wake/FG Service", accent = MaterialTheme.colorScheme.secondary)
+                        StatusPill(text = "BOOT", accent = sem.warning)
                     }
                     val sweeps = app.backgroundPolicy?.sweepCount ?: 0
                     if (sweeps > 0) {
@@ -353,7 +503,7 @@ private fun BackgroundGuardAppCard(
                 modifier = Modifier.testTag("guard_adb_${app.packageName}")
             ) {
                 Icon(
-                    imageVector = Icons.Rounded.Terminal,
+                    imageVector = QuellIcons.Terminal,
                     contentDescription = "${s.adbCommandButton}: ${app.appLabel}",
                     tint = MaterialTheme.colorScheme.onSurfaceVariant,
                     modifier = Modifier.size(20.dp)

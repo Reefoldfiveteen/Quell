@@ -1,5 +1,10 @@
 package com.reefx.quell
 
+import android.Manifest
+import android.content.ComponentCallbacks2
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.os.Build
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
@@ -17,17 +22,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.widthIn
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.outlined.Apps
-import androidx.compose.material.icons.outlined.MonitorHeart
-import androidx.compose.material.icons.outlined.Security
-import androidx.compose.material.icons.outlined.Shield
-import androidx.compose.material.icons.outlined.Tune
-import androidx.compose.material.icons.rounded.Apps
-import androidx.compose.material.icons.rounded.MonitorHeart
-import androidx.compose.material.icons.rounded.Security
-import androidx.compose.material.icons.rounded.Shield
-import androidx.compose.material.icons.rounded.Tune
+import androidx.core.content.ContextCompat
 import androidx.compose.material3.Badge
 import androidx.compose.material3.BadgedBox
 import androidx.compose.material3.Icon
@@ -42,6 +37,7 @@ import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -57,6 +53,9 @@ import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.reefx.quell.data.system.ShizukuBridge
@@ -64,6 +63,9 @@ import com.reefx.quell.ui.MainViewModel
 import com.reefx.quell.ui.UiEvent
 import com.reefx.quell.ui.components.AdbCommandDialog
 import com.reefx.quell.ui.components.AppDetailSheet
+import com.reefx.quell.ui.components.AppIconMemoryCache
+import com.reefx.quell.ui.components.LockdownExitConfirmDialog
+import com.reefx.quell.ui.components.LockdownSelectorSheet
 import com.reefx.quell.ui.components.PrivilegePromptDialog
 import com.reefx.quell.ui.i18n.AppStrings
 import com.reefx.quell.ui.i18n.LocalAppStrings
@@ -74,6 +76,7 @@ import com.reefx.quell.ui.screens.BackgroundGuardScreen
 import com.reefx.quell.ui.screens.MonitorScreen
 import com.reefx.quell.ui.screens.PermissionsScreen
 import com.reefx.quell.ui.screens.SettingsScreen
+import com.reefx.quell.ui.theme.QuellIcons
 import com.reefx.quell.ui.theme.SysPulseTheme
 import kotlinx.coroutines.launch
 
@@ -82,11 +85,11 @@ private enum class MainTab(
     val selectedIcon: ImageVector,
     val unselectedIcon: ImageVector
 ) {
-    MONITOR("monitor", Icons.Rounded.MonitorHeart, Icons.Outlined.MonitorHeart),
-    APPS("apps", Icons.Rounded.Apps, Icons.Outlined.Apps),
-    GUARD("guard", Icons.Rounded.Shield, Icons.Outlined.Shield),
-    PERMISSIONS("permissions", Icons.Rounded.Security, Icons.Outlined.Security),
-    SETTINGS("settings", Icons.Rounded.Tune, Icons.Outlined.Tune);
+    MONITOR("monitor", QuellIcons.MonitorHeart, QuellIcons.MonitorHeart),
+    APPS("apps", QuellIcons.Apps, QuellIcons.Apps),
+    GUARD("guard", QuellIcons.Shield, QuellIcons.ShieldOutlined),
+    PERMISSIONS("permissions", QuellIcons.Security, QuellIcons.Security),
+    SETTINGS("settings", QuellIcons.Tune, QuellIcons.Tune);
 
     fun label(s: AppStrings): String = when (this) {
         MONITOR -> s.navMonitor
@@ -98,11 +101,27 @@ private enum class MainTab(
 }
 
 class MainActivity : ComponentActivity() {
+    private val openLockdownSheetTrigger = mutableStateOf(false)
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
+        if (intent?.getBooleanExtra(EXTRA_OPEN_LOCKDOWN_SHEET, false) == true) {
+            openLockdownSheetTrigger.value = true
+        }
         setContent {
-            SysPulseApp()
+            SysPulseApp(
+                openLockdownSheetExternal = openLockdownSheetTrigger.value,
+                onConsumeOpenLockdownSheet = { openLockdownSheetTrigger.value = false }
+            )
+        }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        if (intent.getBooleanExtra(EXTRA_OPEN_LOCKDOWN_SHEET, false)) {
+            openLockdownSheetTrigger.value = true
         }
     }
 
@@ -110,18 +129,65 @@ class MainActivity : ComponentActivity() {
         super.onResume()
         ShizukuBridge.refreshStatus()
     }
+
+    override fun onTrimMemory(level: Int) {
+        super.onTrimMemory(level)
+        if (level >= ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN) {
+            AppIconMemoryCache.clear()
+        }
+    }
+
+    companion object {
+        const val EXTRA_OPEN_LOCKDOWN_SHEET = "com.reefx.quell.extra.OPEN_LOCKDOWN_SHEET"
+    }
 }
 
 @Composable
-fun SysPulseApp(viewModel: MainViewModel = viewModel()) {
+fun SysPulseApp(
+    viewModel: MainViewModel = viewModel(),
+    openLockdownSheetExternal: Boolean = false,
+    onConsumeOpenLockdownSheet: () -> Unit = {}
+) {
     val state by viewModel.uiState.collectAsStateWithLifecycle()
     val settings by viewModel.settings.collectAsStateWithLifecycle()
     val logs by viewModel.recentLogs.collectAsStateWithLifecycle()
     val snackbarHostState = remember { SnackbarHostState() }
     val scope = rememberCoroutineScope()
     val context = LocalContext.current
+    val lifecycleOwner = LocalLifecycleOwner.current
+
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            when (event) {
+                Lifecycle.Event.ON_RESUME -> viewModel.onAppResumed()
+                Lifecycle.Event.ON_PAUSE -> viewModel.onAppPaused()
+                Lifecycle.Event.ON_STOP -> viewModel.onAppStopped()
+                else -> Unit
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
+
+    val notificationPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
+    ) {
+        // Start GuardMonitorService regardless; notification displays cleanly when granted
+        viewModel.setGuardServiceEnabled(true)
+    }
 
     var currentTab by rememberSaveable { mutableStateOf(MainTab.MONITOR) }
+
+    LaunchedEffect(currentTab) {
+        viewModel.onActiveTabChanged(currentTab.route)
+    }
+
+    LaunchedEffect(openLockdownSheetExternal) {
+        if (openLockdownSheetExternal) {
+            viewModel.openLockdownSheet()
+            onConsumeOpenLockdownSheet()
+        }
+    }
 
     // Back press on secondary tabs returns to Monitor tab cleanly
     BackHandler(enabled = currentTab != MainTab.MONITOR) {
@@ -252,7 +318,12 @@ fun SysPulseApp(viewModel: MainViewModel = viewModel()) {
                                     onRefreshProcesses = viewModel::refreshProcessesNow,
                                     onKillProcess = viewModel::killProcess,
                                     onInspectPackage = { pkg -> viewModel.inspectApp(pkg) },
-                                    onOpenPrivilegePrompt = viewModel::openPrivilegePrompt
+                                    onOpenPrivilegePrompt = viewModel::openPrivilegePrompt,
+                                    onOptimizeRam = viewModel::optimizeDeviceRam,
+                                    onToggleLockdownMaster = viewModel::onToggleLockdownMaster,
+                                    onOpenLockdownSelector = viewModel::openLockdownSheet,
+                                    onOpenLockdownDisplay = viewModel::openLockdownHomeDisplay,
+                                    onRequestExitLockdown = viewModel::requestExitLockdown
                                 )
 
                                 MainTab.APPS -> AppsScreen(
@@ -277,6 +348,7 @@ fun SysPulseApp(viewModel: MainViewModel = viewModel()) {
 
                                 MainTab.GUARD -> BackgroundGuardScreen(
                                     state = state,
+                                    settings = settings,
                                     onQueryChange = viewModel::updateGuardQuery,
                                     onToggleOnlyAutoStart = viewModel::toggleGuardShowOnlyAutoStart,
                                     onToggleAppRestriction = { app, restrict ->
@@ -286,10 +358,32 @@ fun SysPulseApp(viewModel: MainViewModel = viewModel()) {
                                             showAdbDialogOnNonRoot = restrict
                                         )
                                     },
+                                    onToggleGuardService = { enabled ->
+                                        if (enabled && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                                            val granted = ContextCompat.checkSelfPermission(
+                                                context,
+                                                Manifest.permission.POST_NOTIFICATIONS
+                                            ) == PackageManager.PERMISSION_GRANTED
+                                            if (!granted) {
+                                                notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+                                            } else {
+                                                viewModel.setGuardServiceEnabled(true)
+                                            }
+                                        } else {
+                                            viewModel.setGuardServiceEnabled(enabled)
+                                        }
+                                    },
+                                    onToggleSemiFreeze = viewModel::setSemiFreezeMode,
+                                    onWatchdogIntervalChange = viewModel::setGuardWatchdogIntervalMin,
+                                    onToggleStrictGuard = viewModel::setStrictGuardMode,
                                     onSweepAllRestricted = viewModel::sweepAllRestrictedApps,
                                     onOpenBatchAdbScript = viewModel::openBatchAdbScriptDialog,
                                     onShowAppAdbCommand = viewModel::showAdbCommandForApp,
-                                    onInspectApp = { app -> viewModel.inspectApp(app.packageName) }
+                                    onInspectApp = { app -> viewModel.inspectApp(app.packageName) },
+                                    onToggleLockdownMaster = viewModel::onToggleLockdownMaster,
+                                    onOpenLockdownSelector = viewModel::openLockdownSheet,
+                                    onOpenLockdownDisplay = viewModel::openLockdownHomeDisplay,
+                                    onRequestExitLockdown = viewModel::requestExitLockdown
                                 )
 
                                 MainTab.PERMISSIONS -> PermissionsScreen(
@@ -318,7 +412,25 @@ fun SysPulseApp(viewModel: MainViewModel = viewModel()) {
                                     onRequestRoot = viewModel::requestRootAccess,
                                     onRescanPrivilege = { viewModel.refreshPrivilegeAndApps() },
                                     onOpenUsageAccess = { viewModel.privilegeExecutor.openUsageAccessSettings() },
-                                    onClearLogs = viewModel::clearActionLogs
+                                    onClearLogs = viewModel::clearActionLogs,
+                                    onTrimQuellMemory = viewModel::trimQuellMemory,
+                                    onToggleGuardService = { enabled ->
+                                        if (enabled && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                                            val granted = ContextCompat.checkSelfPermission(
+                                                context,
+                                                Manifest.permission.POST_NOTIFICATIONS
+                                            ) == PackageManager.PERMISSION_GRANTED
+                                            if (!granted) {
+                                                notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+                                            } else {
+                                                viewModel.setGuardServiceEnabled(true)
+                                            }
+                                        } else {
+                                            viewModel.setGuardServiceEnabled(enabled)
+                                        }
+                                    },
+                                    onToggleSemiFreeze = viewModel::setSemiFreezeMode,
+                                    onOpenBatteryOptimization = { viewModel.privilegeExecutor.openBatteryOptimizationSettings() }
                                 )
                             }
                         }
@@ -328,39 +440,41 @@ fun SysPulseApp(viewModel: MainViewModel = viewModel()) {
         }
 
         // Buge App Inspector + Background Control Bottom Sheet
-        if (inspectedApp != null) {
+        val sheetApp = state.inspectedAppDetail ?: inspectedApp
+        if (sheetApp != null) {
             AppDetailSheet(
-                app = inspectedApp,
+                app = sheetApp,
                 sizeUnit = settings.sizeUnit,
+                isLoadingDetail = state.isLoadingAppDetail,
                 onDismiss = { viewModel.inspectApp(null) },
                 onToggleBackgroundRestrict = { restrict ->
                     viewModel.setBackgroundRestriction(
-                        app = inspectedApp,
+                        app = sheetApp,
                         restrict = restrict,
                         showAdbDialogOnNonRoot = restrict
                     )
                 },
-                onShowAdbCommand = { viewModel.showAdbCommandForApp(inspectedApp) },
+                onShowAdbCommand = { viewModel.showAdbCommandForApp(sheetApp) },
                 onLaunchApp = {
-                    if (!viewModel.privilegeExecutor.launchApp(inspectedApp.packageName)) {
+                    if (!viewModel.privilegeExecutor.launchApp(sheetApp.packageName)) {
                         scope.launch {
                             snackbarHostState.showSnackbar(strings.noLaunchActivityToast)
                         }
                     }
                 },
-                onForceStop = { viewModel.forceStopApp(inspectedApp) },
-                onOpenSettings = { viewModel.privilegeExecutor.openAppDetailsSettings(inspectedApp.packageName) },
-                onToggleDisable = { viewModel.toggleAppEnabled(inspectedApp) },
-                onClearCache = { viewModel.clearAppCache(inspectedApp) },
+                onForceStop = { viewModel.forceStopApp(sheetApp) },
+                onOpenSettings = { viewModel.privilegeExecutor.openAppDetailsSettings(sheetApp.packageName) },
+                onToggleDisable = { viewModel.toggleAppEnabled(sheetApp) },
+                onClearCache = { viewModel.clearAppCache(sheetApp) },
                 onExportApk = {
-                    val safeName = inspectedApp.appLabel.replace(Regex("[^a-zA-Z0-9._-]"), "_")
-                    viewModel.prepareApkExport(inspectedApp.sourceApkPath)
-                    exportApkLauncher.launch("${safeName}_v${inspectedApp.versionName}.apk")
+                    val safeName = sheetApp.appLabel.replace(Regex("[^a-zA-Z0-9._-]"), "_")
+                    viewModel.prepareApkExport(sheetApp.sourceApkPath)
+                    exportApkLauncher.launch("${safeName}_v${sheetApp.versionName}.apk")
                 },
-                onShareApk = { viewModel.shareAppApk(inspectedApp) },
-                onUninstall = { viewModel.privilegeExecutor.requestUninstall(inspectedApp.packageName) },
+                onShareApk = { viewModel.shareAppApk(sheetApp) },
+                onUninstall = { viewModel.privilegeExecutor.requestUninstall(sheetApp.packageName) },
                 onTogglePermission = { permName, granted ->
-                    viewModel.togglePermission(inspectedApp, permName, granted)
+                    viewModel.togglePermission(sheetApp, permName, granted)
                 }
             )
         }
@@ -390,6 +504,30 @@ fun SysPulseApp(viewModel: MainViewModel = viewModel()) {
                 onRequestShizuku = viewModel::requestShizukuPermission,
                 onRequestRoot = viewModel::requestRootAccess,
                 onContinueStandard = { viewModel.dismissStartupPrivilegePrompt(markSeen = true) }
+            )
+        }
+
+        // Quell Lockdown Whitelist Selector Sheet
+        if (state.lockdown.showSelectorSheet) {
+            LockdownSelectorSheet(
+                apps = state.apps,
+                lockdown = state.lockdown,
+                onDismiss = viewModel::dismissLockdownSheet,
+                onToggleMaster = viewModel::onToggleLockdownMaster,
+                onToggleWhitelist = viewModel::toggleLockdownWhitelist,
+                onClearWhitelist = viewModel::clearLockdownWhitelist,
+                onOpenLockdownDisplay = {
+                    viewModel.dismissLockdownSheet()
+                    viewModel.openLockdownHomeDisplay()
+                }
+            )
+        }
+
+        // 1-Tap Exit Lockdown Confirmation Dialog
+        if (state.lockdown.showExitConfirmDialog) {
+            LockdownExitConfirmDialog(
+                onConfirm = viewModel::confirmExitLockdown,
+                onDismiss = viewModel::dismissExitLockdownConfirm
             )
         }
     }

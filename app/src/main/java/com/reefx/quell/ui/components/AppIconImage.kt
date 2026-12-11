@@ -10,8 +10,6 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.rounded.Android
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.Composable
@@ -28,11 +26,46 @@ import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import com.reefx.quell.ui.theme.QuellIcons
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 
-private object AppIconMemoryCache {
-    val cache = LruCache<String, ImageBitmap>(160)
+/**
+ * Ultra-lean byte-budgeted app icon memory cache (strict 1 MB cap, 56px decode ceiling,
+ * and Semaphore(2) decode throttling) so Quell stays minimal in RAM even when scrolling
+ * hundreds of installed packages.
+ */
+object AppIconMemoryCache {
+    private const val MAX_CACHE_KB = 1024 // 1 MB hard RAM ceiling
+    private val decodeSemaphore = Semaphore(permits = 2)
+
+    private val cache = object : LruCache<String, Bitmap>(MAX_CACHE_KB) {
+        override fun sizeOf(key: String, value: Bitmap): Int {
+            return (value.allocationByteCount / 1024).coerceAtLeast(1)
+        }
+    }
+
+    fun get(packageName: String): ImageBitmap? = cache.get(packageName)?.asImageBitmap()
+
+    fun put(packageName: String, bitmap: Bitmap) {
+        cache.put(packageName, bitmap)
+    }
+
+    fun currentSizeKb(): Int = cache.size()
+
+    fun trimToHalf() {
+        cache.trimToSize(MAX_CACHE_KB / 2)
+    }
+
+    fun clear() {
+        cache.evictAll()
+    }
+
+    suspend fun loadThrottled(block: () -> Bitmap?): Bitmap? = decodeSemaphore.withPermit {
+        withContext(Dispatchers.IO) { block() }
+    }
 }
 
 @Composable
@@ -44,20 +77,20 @@ fun AppIconImage(
 ) {
     val context = LocalContext.current
     var bitmap by remember(packageName) {
-        mutableStateOf(AppIconMemoryCache.cache.get(packageName))
+        mutableStateOf(AppIconMemoryCache.get(packageName))
     }
 
     LaunchedEffect(packageName) {
         if (bitmap == null) {
-            val loaded = withContext(Dispatchers.IO) {
+            val loaded = AppIconMemoryCache.loadThrottled {
                 runCatching {
                     val drawable = context.packageManager.getApplicationIcon(packageName)
-                    drawableToImageBitmap(drawable, 96)
+                    drawableToScaledBitmap(drawable, 56)
                 }.getOrNull()
             }
             if (loaded != null) {
-                AppIconMemoryCache.cache.put(packageName, loaded)
-                bitmap = loaded
+                AppIconMemoryCache.put(packageName, loaded)
+                bitmap = loaded.asImageBitmap()
             }
         }
     }
@@ -80,7 +113,7 @@ fun AppIconImage(
             contentAlignment = Alignment.Center
         ) {
             Icon(
-                imageVector = Icons.Rounded.Android,
+                imageVector = QuellIcons.Android,
                 contentDescription = contentDescription,
                 tint = MaterialTheme.colorScheme.primary,
                 modifier = Modifier.size(size * 0.56f)
@@ -89,9 +122,14 @@ fun AppIconImage(
     }
 }
 
-private fun drawableToImageBitmap(drawable: Drawable, targetPx: Int): ImageBitmap {
+private fun drawableToScaledBitmap(drawable: Drawable, targetPx: Int): Bitmap {
     if (drawable is BitmapDrawable && drawable.bitmap != null) {
-        return drawable.bitmap.asImageBitmap()
+        val src = drawable.bitmap
+        return if (src.width > targetPx || src.height > targetPx) {
+            Bitmap.createScaledBitmap(src, targetPx, targetPx, true)
+        } else {
+            src
+        }
     }
     val width = drawable.intrinsicWidth.takeIf { it > 0 }?.coerceAtMost(targetPx) ?: targetPx
     val height = drawable.intrinsicHeight.takeIf { it > 0 }?.coerceAtMost(targetPx) ?: targetPx
@@ -99,5 +137,5 @@ private fun drawableToImageBitmap(drawable: Drawable, targetPx: Int): ImageBitma
     val canvas = Canvas(bmp)
     drawable.setBounds(0, 0, canvas.width, canvas.height)
     drawable.draw(canvas)
-    return bmp.asImageBitmap()
+    return bmp
 }

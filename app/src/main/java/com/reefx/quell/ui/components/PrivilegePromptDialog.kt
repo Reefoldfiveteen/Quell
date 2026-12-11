@@ -12,10 +12,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.rounded.AdminPanelSettings
-import androidx.compose.material.icons.rounded.Bolt
 import androidx.compose.material.icons.rounded.CheckCircle
-import androidx.compose.material.icons.rounded.Terminal
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
@@ -38,6 +35,7 @@ import com.reefx.quell.ui.MainUiState
 import com.reefx.quell.ui.i18n.LocalAppStrings
 import com.reefx.quell.ui.theme.LocalTelemetryColors
 import com.reefx.quell.ui.theme.MonoFontFamily
+import com.reefx.quell.ui.theme.QuellIcons
 
 @Composable
 fun PrivilegePromptDialog(
@@ -129,7 +127,7 @@ fun PrivilegePromptDialog(
                             imageVector = if (state.shizukuStatus == ShizukuStatus.GRANTED) {
                                 Icons.Rounded.CheckCircle
                             } else {
-                                Icons.Rounded.Bolt
+                                QuellIcons.Bolt
                             },
                             contentDescription = "Shizuku",
                             tint = shizukuAccent,
@@ -167,7 +165,7 @@ fun PrivilegePromptDialog(
                             imageVector = if (rootActive) {
                                 Icons.Rounded.CheckCircle
                             } else {
-                                Icons.Rounded.AdminPanelSettings
+                                QuellIcons.AdminPanelSettings
                             },
                             contentDescription = "Root",
                             tint = rootAccent,
@@ -195,7 +193,7 @@ fun PrivilegePromptDialog(
                         .fillMaxWidth()
                         .testTag("startup_request_shizuku_button")
                 ) {
-                    Icon(Icons.Rounded.Bolt, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Icon(QuellIcons.Bolt, contentDescription = null, modifier = Modifier.size(18.dp))
                     Spacer(modifier = Modifier.width(8.dp))
                     Text(shizukuButtonLabel)
                 }
@@ -214,7 +212,7 @@ fun PrivilegePromptDialog(
                             strokeWidth = 2.dp
                         )
                     } else {
-                        Icon(Icons.Rounded.Terminal, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Icon(QuellIcons.Terminal, contentDescription = null, modifier = Modifier.size(18.dp))
                     }
                     Spacer(modifier = Modifier.width(8.dp))
                     Text(s.requestRootButton)

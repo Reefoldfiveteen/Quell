@@ -8,7 +8,6 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import rikka.shizuku.Shizuku
-import java.util.concurrent.TimeUnit
 
 enum class ShizukuStatus {
     NOT_INSTALLED,
@@ -135,9 +134,12 @@ object ShizukuBridge {
 
     /**
      * Executes a shell command via Shizuku's privileged remote process (UID 2000 ADB or UID 0 Root).
+     * Drains stdout/stderr concurrently and awaits blocking process.waitFor() with a timeout watchdog
+     * to avoid pipe deadlocks and ShizukuRemoteProcess IllegalThreadStateException ("process hasn't exited").
      */
-    fun runCommand(command: String): Pair<Boolean, String> {
+    fun runCommand(command: String, timeoutMs: Long = 8_000L): Pair<Boolean, String> {
         if (!isGranted()) return false to "Izin Shizuku belum diberikan"
+        var process: Process? = null
         return try {
             val method = Shizuku::class.java.getDeclaredMethod(
                 "newProcess",
@@ -146,18 +148,61 @@ object ShizukuBridge {
                 String::class.java
             ).apply { isAccessible = true }
 
-            val process = method.invoke(null, arrayOf("sh", "-c", command), null, null) as Process
-            val finished = process.waitFor(5, TimeUnit.SECONDS)
-            if (!finished) {
-                process.destroyForcibly()
-                return false to "Timeout"
+            process = method.invoke(null, arrayOf("sh", "-c", command), null, null) as Process
+            val proc = process
+
+            val stdoutBuilder = StringBuilder()
+            val stderrBuilder = StringBuilder()
+
+            val outThread = Thread {
+                runCatching {
+                    proc.inputStream.bufferedReader().use { reader ->
+                        stdoutBuilder.append(reader.readText())
+                    }
+                }
+            }.apply { isDaemon = true; start() }
+
+            val errThread = Thread {
+                runCatching {
+                    proc.errorStream.bufferedReader().use { reader ->
+                        stderrBuilder.append(reader.readText())
+                    }
+                }
+            }.apply { isDaemon = true; start() }
+
+            var exitCode = -1
+            var waitError: Throwable? = null
+            val waitThread = Thread {
+                try {
+                    exitCode = proc.waitFor()
+                } catch (t: Throwable) {
+                    waitError = t
+                }
+            }.apply { isDaemon = true; start() }
+
+            waitThread.join(timeoutMs)
+            if (waitThread.isAlive) {
+                runCatching { proc.destroy() }
+                waitThread.interrupt()
+                return false to "Perintah Shizuku timeout (${timeoutMs / 1000}s)"
             }
-            val stdout = process.inputStream.bufferedReader().use { it.readText() }.trim()
-            val stderr = process.errorStream.bufferedReader().use { it.readText() }.trim()
+
+            // Give stream readers a brief window to flush any remaining bytes
+            outThread.join(1_000L)
+            errThread.join(1_000L)
+
+            if (waitError != null) {
+                return false to (waitError?.message ?: "Gagal menunggu proses Shizuku")
+            }
+
+            val stdout = stdoutBuilder.toString().trim()
+            val stderr = stderrBuilder.toString().trim()
             val combined = listOf(stdout, stderr).filter { it.isNotBlank() }.joinToString("\n")
-            (process.exitValue() == 0) to combined
+            (exitCode == 0) to combined
         } catch (e: Throwable) {
             false to (e.cause?.message ?: e.message ?: "Gagal menjalankan perintah Shizuku")
+        } finally {
+            runCatching { process?.destroy() }
         }
     }
 }

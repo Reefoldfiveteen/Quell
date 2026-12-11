@@ -2,6 +2,7 @@ package com.reefx.quell.ui.screens
 
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.basicMarquee
@@ -22,20 +23,11 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.rounded.BatteryChargingFull
-import androidx.compose.material.icons.rounded.BatteryStd
-import androidx.compose.material.icons.rounded.Bolt
 import androidx.compose.material.icons.rounded.Close
-import androidx.compose.material.icons.rounded.ExpandLess
-import androidx.compose.material.icons.rounded.ExpandMore
-import androidx.compose.material.icons.rounded.Memory
-import androidx.compose.material.icons.rounded.NetworkCheck
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Search
-import androidx.compose.material.icons.rounded.SdStorage
-import androidx.compose.material.icons.rounded.Speed
-import androidx.compose.material.icons.rounded.StopCircle
-import androidx.compose.material.icons.rounded.Thermostat
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -53,9 +45,9 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
@@ -68,12 +60,14 @@ import com.reefx.quell.data.system.ProcessItem
 import com.reefx.quell.ui.FormatUtils
 import com.reefx.quell.ui.MainUiState
 import com.reefx.quell.ui.components.AppIconImage
+import com.reefx.quell.ui.components.LockdownControlCard
 import com.reefx.quell.ui.components.RadialMetricGauge
 import com.reefx.quell.ui.components.StatusPill
 import com.reefx.quell.ui.components.TelemetrySparklineChart
 import com.reefx.quell.ui.i18n.LocalAppStrings
 import com.reefx.quell.ui.theme.LocalTelemetryColors
 import com.reefx.quell.ui.theme.MonoFontFamily
+import com.reefx.quell.ui.theme.QuellIcons
 import java.util.Locale
 
 @Composable
@@ -85,7 +79,12 @@ fun MonitorScreen(
     onRefreshProcesses: () -> Unit,
     onKillProcess: (ProcessItem) -> Unit,
     onInspectPackage: (String) -> Unit,
-    onOpenPrivilegePrompt: () -> Unit
+    onOpenPrivilegePrompt: () -> Unit,
+    onOptimizeRam: () -> Unit,
+    onToggleLockdownMaster: (Boolean) -> Unit,
+    onOpenLockdownSelector: () -> Unit,
+    onOpenLockdownDisplay: () -> Unit,
+    onRequestExitLockdown: () -> Unit
 ) {
     val sem = LocalTelemetryColors.current
     val s = LocalAppStrings.current
@@ -103,6 +102,9 @@ fun MonitorScreen(
     }
 
     val t = state.telemetry
+    val eligibleUserAppsCount = remember(state.apps, state.lockdown.safeListPackages) {
+        state.apps.count { !it.isSystemApp && !state.lockdown.safeListPackages.contains(it.packageName) }
+    }
 
     LazyColumn(
         modifier = Modifier
@@ -117,27 +119,58 @@ fun MonitorScreen(
                 modifier = Modifier
                     .fillMaxWidth()
                     .clip(RoundedCornerShape(20.dp))
-                    .background(MaterialTheme.colorScheme.surfaceContainerLowest)
-            ) {
-                Image(
-                    painter = painterResource(id = R.drawable.img_telemetry_banner_1796926738412),
-                    contentDescription = "Latar telemetri sistem",
-                    contentScale = ContentScale.Crop,
-                    modifier = Modifier.matchParentSize()
-                )
-                Box(
-                    modifier = Modifier
-                        .matchParentSize()
-                        .background(
-                            Brush.horizontalGradient(
-                                colors = listOf(
-                                    Color(0xE80C0F14),
-                                    Color(0xB80C0F14),
-                                    Color(0x880C0F14)
-                                )
+                    .background(
+                        Brush.linearGradient(
+                            colors = listOf(
+                                Color(0xFF0E131F),
+                                Color(0xFF121A2B),
+                                Color(0xFF141824)
                             )
                         )
-                )
+                    )
+            ) {
+                Canvas(modifier = Modifier.matchParentSize()) {
+                    val step = 28.dp.toPx()
+                    val gridColor = Color(0x1600BAD4)
+                    var x = step
+                    while (x < size.width) {
+                        drawLine(
+                            color = gridColor,
+                            start = Offset(x, 0f),
+                            end = Offset(x, size.height),
+                            strokeWidth = 1f
+                        )
+                        x += step
+                    }
+                    var y = step
+                    while (y < size.height) {
+                        drawLine(
+                            color = gridColor,
+                            start = Offset(0f, y),
+                            end = Offset(size.width, y),
+                            strokeWidth = 1f
+                        )
+                        y += step
+                    }
+                    drawCircle(
+                        brush = Brush.radialGradient(
+                            colors = listOf(Color(0x3600BAD4), Color.Transparent),
+                            center = Offset(size.width * 0.86f, size.height * 0.22f),
+                            radius = size.width * 0.48f
+                        ),
+                        radius = size.width * 0.48f,
+                        center = Offset(size.width * 0.86f, size.height * 0.22f)
+                    )
+                    drawCircle(
+                        brush = Brush.radialGradient(
+                            colors = listOf(Color(0x28FF3B47), Color.Transparent),
+                            center = Offset(size.width * 0.16f, size.height * 0.95f),
+                            radius = size.width * 0.42f
+                        ),
+                        radius = size.width * 0.42f,
+                        center = Offset(size.width * 0.16f, size.height * 0.95f)
+                    )
+                }
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -198,6 +231,19 @@ fun MonitorScreen(
             }
         }
 
+        // Lockdown Mode Quick Access Card
+        item(key = "monitor_lockdown_card") {
+            LockdownControlCard(
+                lockdown = state.lockdown,
+                userAppsCount = eligibleUserAppsCount,
+                tagPrefix = "monitor",
+                onToggleMaster = onToggleLockdownMaster,
+                onOpenSelector = onOpenLockdownSelector,
+                onOpenLockdownDisplay = onOpenLockdownDisplay,
+                onRequestExitLockdown = onRequestExitLockdown
+            )
+        }
+
         // CPU Live Telemetry Card (GNOME System Monitor style)
         item(key = "cpu_card") {
             Surface(
@@ -218,7 +264,7 @@ fun MonitorScreen(
                     ) {
                         Row(verticalAlignment = Alignment.CenterVertically) {
                             Icon(
-                                imageVector = Icons.Rounded.Speed,
+                                imageVector = QuellIcons.Speed,
                                 contentDescription = "CPU",
                                 tint = sem.cpuAccent,
                                 modifier = Modifier.size(20.dp)
@@ -265,7 +311,7 @@ fun MonitorScreen(
                             color = MaterialTheme.colorScheme.primary
                         )
                         Icon(
-                            imageVector = if (showCpuCores) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore,
+                            imageVector = if (showCpuCores) QuellIcons.ExpandLess else QuellIcons.ExpandMore,
                             contentDescription = null,
                             tint = MaterialTheme.colorScheme.primary
                         )
@@ -354,7 +400,7 @@ fun MonitorScreen(
                         ) {
                             Row(verticalAlignment = Alignment.CenterVertically) {
                                 Icon(
-                                    imageVector = Icons.Rounded.Memory,
+                                    imageVector = QuellIcons.Memory,
                                     contentDescription = "RAM",
                                     tint = sem.ramAccent,
                                     modifier = Modifier.size(18.dp)
@@ -387,6 +433,29 @@ fun MonitorScreen(
                         lineColor = sem.ramAccent,
                         maxValue = 100f
                     )
+
+                    FilledTonalButton(
+                        onClick = onOptimizeRam,
+                        enabled = !state.isOptimizingRam,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("clean_ram_button")
+                    ) {
+                        if (state.isOptimizingRam) {
+                            CircularProgressIndicator(
+                                modifier = Modifier.size(16.dp),
+                                strokeWidth = 2.dp
+                            )
+                        } else {
+                            Icon(
+                                imageVector = QuellIcons.CleaningServices,
+                                contentDescription = null,
+                                modifier = Modifier.size(16.dp)
+                            )
+                        }
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text(if (state.isOptimizingRam) s.cleaningRamLabel else s.cleanRamButton)
+                    }
                 }
             }
         }
@@ -409,7 +478,7 @@ fun MonitorScreen(
                     ) {
                         Row(verticalAlignment = Alignment.CenterVertically) {
                             Icon(
-                                imageVector = Icons.Rounded.NetworkCheck,
+                                imageVector = QuellIcons.NetworkCheck,
                                 contentDescription = s.networkTitle,
                                 tint = sem.netDownAccent,
                                 modifier = Modifier.size(18.dp)
@@ -442,7 +511,7 @@ fun MonitorScreen(
                     ) {
                         Row(verticalAlignment = Alignment.CenterVertically) {
                             Icon(
-                                imageVector = Icons.Rounded.Thermostat,
+                                imageVector = QuellIcons.Thermostat,
                                 contentDescription = s.thermalTitle,
                                 tint = sem.warning,
                                 modifier = Modifier.size(18.dp)
@@ -457,7 +526,7 @@ fun MonitorScreen(
                         )
                         Row(verticalAlignment = Alignment.CenterVertically) {
                             Icon(
-                                imageVector = if (t.batteryCharging) Icons.Rounded.BatteryChargingFull else Icons.Rounded.BatteryStd,
+                                imageVector = if (t.batteryCharging) QuellIcons.BatteryChargingFull else QuellIcons.BatteryStd,
                                 contentDescription = null,
                                 tint = sem.success,
                                 modifier = Modifier.size(14.dp)
@@ -494,7 +563,7 @@ fun MonitorScreen(
                     ) {
                         Row(verticalAlignment = Alignment.CenterVertically) {
                             Icon(
-                                imageVector = Icons.Rounded.SdStorage,
+                                imageVector = QuellIcons.SdStorage,
                                 contentDescription = s.internalStorageTitle,
                                 tint = MaterialTheme.colorScheme.primary,
                                 modifier = Modifier.size(18.dp)
@@ -531,7 +600,7 @@ fun MonitorScreen(
                 ) {
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         Icon(
-                            imageVector = Icons.Rounded.Bolt,
+                            imageVector = QuellIcons.Bolt,
                             contentDescription = null,
                             tint = MaterialTheme.colorScheme.primary,
                             modifier = Modifier.size(20.dp)
@@ -654,7 +723,7 @@ private fun ProcessRowCard(
                     modifier = Modifier.basicMarquee()
                 )
                 Text(
-                    text = "PID ${process.pid} • ${process.user} • ${process.processName}",
+                    text = "PID ${process.pid} • ${process.processName}",
                     style = MaterialTheme.typography.labelSmall.copy(fontFamily = MonoFontFamily),
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                     maxLines = 1,
@@ -665,27 +734,43 @@ private fun ProcessRowCard(
                         text = process.stateLabel,
                         accent = when (process.stateLabel) {
                             "Foreground", "Running" -> sem.cpuAccent
-                            "FG Service", "Layanan BG" -> sem.warning
+                            "FG Service", "BG Service", "Active" -> sem.warning
                             else -> MaterialTheme.colorScheme.secondary
                         }
                     )
-                    if (process.rssKb > 0L) {
-                        StatusPill(
-                            text = FormatUtils.formatBytes(process.rssKb * 1024L, settings.sizeUnit),
-                            accent = sem.ramAccent
-                        )
-                    }
                     if (process.isBackgroundRestricted) {
                         StatusPill(text = s.bgBlockedPill, accent = sem.danger)
                     }
                 }
+            }
+            Column(
+                horizontalAlignment = Alignment.End,
+                verticalArrangement = Arrangement.spacedBy(1.dp)
+            ) {
+                Text(
+                    text = if (process.rssKb > 0L) {
+                        FormatUtils.formatBytes(process.rssKb * 1024L, settings.sizeUnit)
+                    } else {
+                        "—"
+                    },
+                    style = MaterialTheme.typography.labelLarge.copy(
+                        fontFamily = MonoFontFamily,
+                        fontWeight = FontWeight.Bold
+                    ),
+                    color = if (process.rssKb > 0L) sem.ramAccent else MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                Text(
+                    text = "RAM",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
             }
             IconButton(
                 onClick = onKill,
                 modifier = Modifier.testTag("kill_process_${process.pid}")
             ) {
                 Icon(
-                    imageVector = Icons.Rounded.StopCircle,
+                    imageVector = QuellIcons.StopCircle,
                     contentDescription = "${s.killProcessDesc} ${process.appLabel}",
                     tint = sem.danger
                 )

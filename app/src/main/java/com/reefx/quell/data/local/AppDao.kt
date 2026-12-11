@@ -11,6 +11,9 @@ interface AppDao {
     @Query("SELECT * FROM background_policies ORDER BY updatedAt DESC")
     fun observePolicies(): Flow<List<BackgroundPolicyEntity>>
 
+    @Query("SELECT * FROM background_policies WHERE restrictBackground = 1")
+    suspend fun getRestrictedPolicies(): List<BackgroundPolicyEntity>
+
     @Query("SELECT * FROM background_policies WHERE packageName = :packageName LIMIT 1")
     suspend fun getPolicy(packageName: String): BackgroundPolicyEntity?
 

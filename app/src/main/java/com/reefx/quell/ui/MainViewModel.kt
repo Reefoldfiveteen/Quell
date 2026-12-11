@@ -14,6 +14,9 @@ import com.reefx.quell.data.local.ThemePreference
 import com.reefx.quell.data.local.UserPreferencesRepository
 import com.reefx.quell.data.local.UserSettings
 import com.reefx.quell.data.system.AppInspectorRepository
+import com.reefx.quell.data.system.AppPermissionMatch
+import com.reefx.quell.data.system.GuardMonitorService
+import com.reefx.quell.data.system.LockdownController
 import com.reefx.quell.data.system.ManagedAppInfo
 import com.reefx.quell.data.system.PermissionCategory
 import com.reefx.quell.data.system.PrivilegeExecutor
@@ -23,9 +26,12 @@ import com.reefx.quell.data.system.ShizukuBridge
 import com.reefx.quell.data.system.ShizukuStatus
 import com.reefx.quell.data.system.SystemTelemetry
 import com.reefx.quell.data.system.SystemTelemetryReader
+import com.reefx.quell.ui.components.AppIconMemoryCache
 import com.reefx.quell.ui.components.CommandSheetState
 import com.reefx.quell.ui.i18n.AppLanguage
 import com.reefx.quell.ui.i18n.resolveAppStrings
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -40,13 +46,15 @@ import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 enum class AppFilter(val label: String) {
     ALL("Semua"),
     USER("Pengguna"),
     SYSTEM("Sistem"),
     AUTO_START("Auto-Start"),
-    RESTRICTED("Dibatasi")
+    RESTRICTED("Dibatasi"),
+    FROZEN("Dibekukan")
 }
 
 enum class AppSort(val label: String) {
@@ -63,6 +71,19 @@ enum class PermissionStatusFilter(val label: String) {
     DENIED("Ditolak")
 }
 
+data class LockdownUiState(
+    val isActive: Boolean = false,
+    val isTransitioning: Boolean = false,
+    val isSuspending: Boolean = true,
+    val progressCurrent: Int = 0,
+    val progressTotal: Int = 0,
+    val whitelistedPackages: Set<String> = emptySet(),
+    val suspendedCount: Int = 0,
+    val safeListPackages: Set<String> = emptySet(),
+    val showSelectorSheet: Boolean = false,
+    val showExitConfirmDialog: Boolean = false
+)
+
 data class MainUiState(
     val privilegeMode: PrivilegeMode = PrivilegeMode.STANDARD,
     val shizukuStatus: ShizukuStatus = ShizukuStatus.NOT_INSTALLED,
@@ -78,7 +99,7 @@ data class MainUiState(
     val netUpHistory: List<Float> = emptyList(),
     val processes: List<ProcessItem> = emptyList(),
     val processQuery: String = "",
-    val showSystemProcesses: Boolean = true,
+    val showSystemProcesses: Boolean = false,
     val isLoadingApps: Boolean = true,
     val apps: List<ManagedAppInfo> = emptyList(),
     val appQuery: String = "",
@@ -87,11 +108,20 @@ data class MainUiState(
     val selectedBatchPackages: Set<String> = emptySet(),
     val selectedPermissionCategory: PermissionCategory = PermissionCategory.AUTO_START,
     val permissionStatusFilter: PermissionStatusFilter = PermissionStatusFilter.ALL,
+    val permissionMatches: List<AppPermissionMatch> = emptyList(),
+    val isLoadingPermissions: Boolean = false,
     val guardQuery: String = "",
     val guardShowOnlyAutoStart: Boolean = false,
     val inspectedAppPackage: String? = null,
+    val inspectedAppDetail: ManagedAppInfo? = null,
+    val isLoadingAppDetail: Boolean = false,
     val commandDialog: CommandSheetState? = null,
-    val isSweeping: Boolean = false
+    val isSweeping: Boolean = false,
+    val isOptimizingRam: Boolean = false,
+    val isGuardServiceRunning: Boolean = false,
+    val quellRamBytes: Long = 0L,
+    val quellIconCacheKb: Int = 0,
+    val lockdown: LockdownUiState = LockdownUiState()
 )
 
 sealed interface UiEvent {
@@ -106,6 +136,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val prefsRepo = UserPreferencesRepository(application)
     private val telemetryReader = SystemTelemetryReader(application)
     val privilegeExecutor = PrivilegeExecutor(application)
+    val lockdownController = LockdownController(application, privilegeExecutor)
     private val inspector = AppInspectorRepository(application, privilegeExecutor)
 
     private val _uiState = MutableStateFlow(MainUiState())
@@ -133,6 +164,23 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     val events: SharedFlow<UiEvent> = _events.asSharedFlow()
 
     private var pendingExportApkPath: String? = null
+    private val lastAutoSweepAt = mutableMapOf<String, Long>()
+    private val ownPackageName: String = application.packageName
+
+    @Volatile
+    private var isUiForeground: Boolean = true
+
+    @Volatile
+    private var activeTabRoute: String = "monitor"
+
+    private val telemetryActiveFlow = MutableStateFlow(true)
+
+    private var inspectJob: Job? = null
+    private var permissionsJob: Job? = null
+
+    private fun updateTelemetryActiveState() {
+        telemetryActiveFlow.value = isUiForeground && activeTabRoute == "monitor"
+    }
 
     init {
         ShizukuBridge.initialize(application) { granted ->
@@ -158,9 +206,37 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             }
         }
         observeShizukuStatus()
+        observeGuardServiceStatus()
+        observeLockdownStatus()
         refreshPrivilegeAndApps(checkStartupPrompt = true)
         observePolicyChanges()
         startTelemetryLoop()
+    }
+
+    private fun observeLockdownStatus() {
+        lockdownController.readSnapshot()
+        viewModelScope.launch {
+            LockdownController.sharedState.collectLatest { snap ->
+                _uiState.update { state ->
+                    state.copy(
+                        lockdown = state.lockdown.copy(
+                            isActive = snap.isActive,
+                            whitelistedPackages = snap.whitelistedPackages,
+                            suspendedCount = snap.suspendedByLockdown.size,
+                            safeListPackages = snap.safeListPackages
+                        )
+                    )
+                }
+            }
+        }
+    }
+
+    private fun observeGuardServiceStatus() {
+        viewModelScope.launch {
+            GuardMonitorService.isRunning.collectLatest { running ->
+                _uiState.update { it.copy(isGuardServiceRunning = running) }
+            }
+        }
     }
 
     private fun observeShizukuStatus() {
@@ -186,6 +262,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 _uiState.update { state ->
                     state.copy(
                         apps = state.apps.map { app -> app.copy(backgroundPolicy = map[app.packageName]) },
+                        inspectedAppDetail = state.inspectedAppDetail?.let { detail ->
+                            detail.copy(backgroundPolicy = map[detail.packageName])
+                        },
                         processes = state.processes.map { proc ->
                             proc.copy(isBackgroundRestricted = restrictedSet.contains(proc.packageName))
                         }
@@ -199,6 +278,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             var tick = 0
             while (isActive) {
+                // Truly park this coroutine at 0.0% CPU (zero wakeups) when Quell is paused/stopped
+                // or when the user is on non-Monitor tabs.
+                telemetryActiveFlow.first { it }
+
                 val snapshot = telemetryReader.readSnapshot()
                 val netDownKb = snapshot.netRxBytesPerSec / 1024f
                 val netUpKb = snapshot.netTxBytesPerSec / 1024f
@@ -206,14 +289,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 _uiState.update { state ->
                     state.copy(
                         telemetry = snapshot,
-                        cpuHistory = (state.cpuHistory + snapshot.cpuUsagePercent).takeLast(32),
-                        ramHistory = (state.ramHistory + (snapshot.ramUsedFraction * 100f)).takeLast(32),
-                        netDownHistory = (state.netDownHistory + netDownKb).takeLast(32),
-                        netUpHistory = (state.netUpHistory + netUpKb).takeLast(32)
+                        cpuHistory = (state.cpuHistory + snapshot.cpuUsagePercent).takeLast(20),
+                        ramHistory = (state.ramHistory + (snapshot.ramUsedFraction * 100f)).takeLast(20),
+                        netDownHistory = (state.netDownHistory + netDownKb).takeLast(20),
+                        netUpHistory = (state.netUpHistory + netUpKb).takeLast(20)
                     )
                 }
 
-                // Refresh process snapshot every 3 ticks so it stays live without janking UI
+                // Refresh process snapshot every 3 ticks on Monitor tab
                 if (tick % 3 == 0 && _uiState.value.apps.isNotEmpty()) {
                     refreshProcessesInternal()
                 }
@@ -223,9 +306,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun refreshPrivilegeAndApps(checkStartupPrompt: Boolean = false) {
+    fun refreshPrivilegeAndApps(
+        checkStartupPrompt: Boolean = false,
+        showLoadingSpinner: Boolean = true
+    ) {
         viewModelScope.launch {
-            _uiState.update { it.copy(isLoadingApps = true) }
+            if (showLoadingSpinner) {
+                _uiState.update { it.copy(isLoadingApps = true) }
+            }
             val shizukuStatus = ShizukuBridge.refreshStatus()
             val mode = privilegeExecutor.detectPrivilegeMode(forceRefresh = true)
             val suPresent = privilegeExecutor.isSuBinaryPresent()
@@ -240,6 +328,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 mode != PrivilegeMode.SHIZUKU_GRANTED &&
                 mode != PrivilegeMode.ROOT
 
+            if (checkStartupPrompt &&
+                (persistedSettings.guardServiceEnabled || GuardMonitorService.isKeepAliveEnabled(getApplication())) &&
+                !GuardMonitorService.isRunning.value
+            ) {
+                GuardMonitorService.startByUser(getApplication())
+            }
+
             _uiState.update {
                 it.copy(
                     privilegeMode = mode,
@@ -250,10 +345,15 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     hasUsageAccess = usageGranted,
                     apps = loadedApps,
                     appFilter = defaultFilter,
-                    isLoadingApps = false
+                    isLoadingApps = false,
+                    isGuardServiceRunning = GuardMonitorService.isRunning.value
                 )
             }
-            refreshProcessesInternal()
+            if (activeTabRoute == "monitor" || activeTabRoute == "guard") {
+                refreshProcessesInternal()
+            } else if (activeTabRoute == "permissions") {
+                loadPermissionsTabInternal()
+            }
         }
     }
 
@@ -344,10 +444,186 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    fun onActiveTabChanged(route: String) {
+        activeTabRoute = route
+        updateTelemetryActiveState()
+        when (route) {
+            "permissions" -> loadPermissionsTabInternal()
+            "settings" -> {
+                permissionsJob?.cancel()
+                _uiState.update { it.copy(permissionMatches = emptyList(), isLoadingPermissions = false) }
+                refreshOwnMemoryUsage()
+            }
+            "monitor", "guard" -> {
+                permissionsJob?.cancel()
+                _uiState.update { it.copy(permissionMatches = emptyList(), isLoadingPermissions = false) }
+                if (_uiState.value.apps.isNotEmpty()) {
+                    viewModelScope.launch { refreshProcessesInternal() }
+                }
+            }
+            else -> {
+                permissionsJob?.cancel()
+                _uiState.update { it.copy(permissionMatches = emptyList(), isLoadingPermissions = false) }
+            }
+        }
+    }
+
+    /**
+     * Parks UI telemetry coroutine at 0.0% CPU while Quell is paused.
+     */
+    fun onAppPaused() {
+        isUiForeground = false
+        updateTelemetryActiveState()
+    }
+
+    /**
+     * Aggressively releases Quell's UI bitmap cache & transient lists when backgrounded,
+     * keeping Quell's resident RAM minimal while GuardMonitorService stays Keep-Alive.
+     */
+    fun onAppStopped() {
+        isUiForeground = false
+        updateTelemetryActiveState()
+        inspectJob?.cancel()
+        permissionsJob?.cancel()
+        AppIconMemoryCache.clear()
+        _uiState.update {
+            it.copy(
+                processes = emptyList(),
+                permissionMatches = emptyList(),
+                isLoadingPermissions = false,
+                inspectedAppDetail = null,
+                isLoadingAppDetail = false,
+                cpuHistory = emptyList(),
+                ramHistory = emptyList(),
+                netDownHistory = emptyList(),
+                netUpHistory = emptyList()
+            )
+        }
+    }
+
+    /**
+     * Called when Quell returns to foreground: resumes telemetry if on Monitor tab,
+     * refreshes Shizuku status, and restores the active tab's live data.
+     */
+    fun onAppResumed() {
+        isUiForeground = true
+        updateTelemetryActiveState()
+        ShizukuBridge.refreshStatus()
+        lockdownController.readSnapshot()
+        viewModelScope.launch {
+            when (activeTabRoute) {
+                "monitor", "guard" -> {
+                    if (_uiState.value.apps.isNotEmpty()) refreshProcessesInternal()
+                }
+                "permissions" -> loadPermissionsTabInternal()
+                "settings" -> refreshOwnMemoryUsage()
+            }
+            val openPkg = _uiState.value.inspectedAppPackage
+            if (openPkg != null && _uiState.value.inspectedAppDetail == null) {
+                inspectApp(openPkg)
+            }
+        }
+    }
+
+    fun refreshOwnMemoryUsage() {
+        viewModelScope.launch {
+            val pss = withContext(Dispatchers.IO) { telemetryReader.readOwnAppPssBytes() }
+            val cacheKb = AppIconMemoryCache.currentSizeKb()
+            _uiState.update { it.copy(quellRamBytes = pss, quellIconCacheKb = cacheKb) }
+        }
+    }
+
+    fun trimQuellMemory() {
+        viewModelScope.launch {
+            val s = resolveAppStrings(settings.value.language)
+            AppIconMemoryCache.clear()
+            _uiState.update {
+                it.copy(
+                    cpuHistory = it.cpuHistory.takeLast(8),
+                    ramHistory = it.ramHistory.takeLast(8),
+                    netDownHistory = it.netDownHistory.takeLast(8),
+                    netUpHistory = it.netUpHistory.takeLast(8),
+                    permissionMatches = if (activeTabRoute == "permissions") it.permissionMatches else emptyList()
+                )
+            }
+            val pss = withContext(Dispatchers.IO) {
+                Runtime.getRuntime().gc()
+                delay(180L)
+                telemetryReader.readOwnAppPssBytes()
+            }
+            _uiState.update {
+                it.copy(
+                    quellRamBytes = pss,
+                    quellIconCacheKb = AppIconMemoryCache.currentSizeKb()
+                )
+            }
+            _events.emit(UiEvent.ShowMessage(s.quellRamTrimmedToast))
+        }
+    }
+
+    private fun loadPermissionsTabInternal() {
+        permissionsJob?.cancel()
+        val apps = _uiState.value.apps
+        val cat = _uiState.value.selectedPermissionCategory
+        if (apps.isEmpty()) return
+        permissionsJob = viewModelScope.launch {
+            _uiState.update { it.copy(isLoadingPermissions = true) }
+            val matches = inspector.loadPermissionsForCategory(apps, cat)
+            _uiState.update {
+                it.copy(
+                    permissionMatches = matches,
+                    isLoadingPermissions = false
+                )
+            }
+        }
+    }
+
     private suspend fun refreshProcessesInternal() {
         val currentApps = _uiState.value.apps.associateBy { it.packageName }
         val restricted = policies.value.filter { it.restrictBackground }.map { it.packageName }.toSet()
-        val procs = inspector.loadRunningProcesses(currentApps, restricted)
+        var procs = inspector.loadRunningProcesses(currentApps, restricted)
+
+        // Active Auto-Guard Watchdog: if a BG-Guarded app slipped back into the background,
+        // automatically re-enforce OS restrictions & force-stop it (never killing the foreground app).
+        if (restricted.isNotEmpty() &&
+            settings.value.autoForceStopOnRestrict &&
+            privilegeExecutor.hasActivePrivilege()
+        ) {
+            val now = System.currentTimeMillis()
+            val leakingCandidates = procs
+                .asSequence()
+                .filter { !it.isLinuxRawProcess && restricted.contains(it.packageName) && it.packageName != ownPackageName }
+                .map { it.packageName }
+                .distinct()
+                .filter { pkg -> (now - (lastAutoSweepAt[pkg] ?: 0L)) >= 4_000L }
+                .toList()
+
+            if (leakingCandidates.isNotEmpty()) {
+                val fgPkg = privilegeExecutor.getForegroundPackage()
+                val toStop = leakingCandidates.filter { it != fgPkg }
+                if (toStop.isNotEmpty()) {
+                    toStop.forEach { lastAutoSweepAt[it] = now }
+                    privilegeExecutor.batchEnforceBackgroundGuard(
+                        packages = toStop,
+                        forceStop = true,
+                        strictMode = settings.value.strictGuardMode,
+                        semiFreeze = settings.value.semiFreezeMode
+                    )
+                    toStop.forEach { pkg -> dao.incrementSweepCount(pkg, now) }
+                    dao.insertLog(
+                        ActionLogEntity(
+                            packageName = toStop.first(),
+                            actionType = "AUTO_GUARD_SWEEP",
+                            summary = "Auto-Guard menangkap & menghentikan ${toStop.size} aplikasi yang aktif di latar belakang",
+                            success = true
+                        )
+                    )
+                    val stoppedSet = toStop.toSet()
+                    procs = procs.filterNot { !it.isLinuxRawProcess && stoppedSet.contains(it.packageName) }
+                }
+            }
+        }
+
         _uiState.update { it.copy(processes = procs) }
     }
 
@@ -357,7 +633,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun updateAppQuery(query: String) = _uiState.update { it.copy(appQuery = query) }
     fun updateAppFilter(filter: AppFilter) = _uiState.update { it.copy(appFilter = filter) }
     fun updateAppSort(sort: AppSort) = _uiState.update { it.copy(appSort = sort) }
-    fun updatePermissionCategory(cat: PermissionCategory) = _uiState.update { it.copy(selectedPermissionCategory = cat) }
+    fun updatePermissionCategory(cat: PermissionCategory) {
+        _uiState.update { it.copy(selectedPermissionCategory = cat) }
+        if (activeTabRoute == "permissions") {
+            loadPermissionsTabInternal()
+        }
+    }
     fun updatePermissionStatusFilter(filter: PermissionStatusFilter) = _uiState.update { it.copy(permissionStatusFilter = filter) }
     fun updateGuardQuery(query: String) = _uiState.update { it.copy(guardQuery = query) }
     fun toggleGuardShowOnlyAutoStart() = _uiState.update { it.copy(guardShowOnlyAutoStart = !it.guardShowOnlyAutoStart) }
@@ -372,7 +653,37 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun clearBatchSelection() = _uiState.update { it.copy(selectedBatchPackages = emptySet()) }
 
-    fun inspectApp(packageName: String?) = _uiState.update { it.copy(inspectedAppPackage = packageName) }
+    fun inspectApp(packageName: String?) {
+        inspectJob?.cancel()
+        if (packageName == null) {
+            _uiState.update {
+                it.copy(
+                    inspectedAppPackage = null,
+                    inspectedAppDetail = null,
+                    isLoadingAppDetail = false
+                )
+            }
+            return
+        }
+        val baseApp = _uiState.value.apps.firstOrNull { it.packageName == packageName }
+        _uiState.update {
+            it.copy(
+                inspectedAppPackage = packageName,
+                inspectedAppDetail = baseApp,
+                isLoadingAppDetail = baseApp != null
+            )
+        }
+        if (baseApp != null) {
+            inspectJob = viewModelScope.launch {
+                val detailed = inspector.loadAppFullDetail(baseApp)
+                _uiState.update { state ->
+                    if (state.inspectedAppPackage == packageName) {
+                        state.copy(inspectedAppDetail = detailed, isLoadingAppDetail = false)
+                    } else state
+                }
+            }
+        }
+    }
     fun dismissCommandDialog() = _uiState.update { it.copy(commandDialog = null) }
 
     // ---- Core Feature: Disable App to Start in Background ----
@@ -385,12 +696,16 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     ) {
         viewModelScope.launch {
             val autoForceStop = settings.value.autoForceStopOnRestrict
+            val strictMode = settings.value.strictGuardMode
+            val semiFreeze = settings.value.semiFreezeMode
             val result = privilegeExecutor.applyBackgroundRestriction(
                 packageName = app.packageName,
                 restrict = restrict,
                 blockBoot = blockBoot,
                 deepSleep = deepSleep,
-                forceStop = autoForceStop
+                forceStop = autoForceStop,
+                strictMode = strictMode,
+                semiFreeze = semiFreeze
             )
 
             if (restrict) {
@@ -420,6 +735,15 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 )
             )
 
+            if (restrict && result.success && autoForceStop) {
+                lastAutoSweepAt[app.packageName] = System.currentTimeMillis()
+                _uiState.update { state ->
+                    state.copy(
+                        processes = state.processes.filterNot { !it.isLinuxRawProcess && it.packageName == app.packageName }
+                    )
+                }
+            }
+
             if (showAdbDialogOnNonRoot && result.needsSystemSettingsFallback && result.adbCommand != null) {
                 _uiState.update {
                     it.copy(
@@ -434,6 +758,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             } else {
                 _events.emit(UiEvent.ShowMessage(result.title + " — " + app.appLabel))
             }
+            delay(250)
             refreshProcessesInternal()
         }
     }
@@ -448,17 +773,16 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             }
             _uiState.update { it.copy(isSweeping = true) }
             val now = System.currentTimeMillis()
-            var count = 0
-            for (policy in restricted) {
-                privilegeExecutor.applyBackgroundRestriction(
-                    packageName = policy.packageName,
-                    restrict = true,
-                    blockBoot = policy.blockBootAutoStart,
-                    deepSleep = policy.deepSleepBucket,
-                    forceStop = true
-                )
-                dao.incrementSweepCount(policy.packageName, now)
-                count++
+            val pkgs = restricted.map { it.packageName }
+            val count = privilegeExecutor.batchEnforceBackgroundGuard(
+                packages = pkgs,
+                forceStop = true,
+                strictMode = settings.value.strictGuardMode,
+                semiFreeze = settings.value.semiFreezeMode
+            )
+            pkgs.forEach { pkg ->
+                lastAutoSweepAt[pkg] = now
+                dao.incrementSweepCount(pkg, now)
             }
             dao.insertLog(
                 ActionLogEntity(
@@ -468,8 +792,15 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     success = true
                 )
             )
-            _uiState.update { it.copy(isSweeping = false) }
+            val stoppedSet = pkgs.toSet()
+            _uiState.update { state ->
+                state.copy(
+                    isSweeping = false,
+                    processes = state.processes.filterNot { !it.isLinuxRawProcess && stoppedSet.contains(it.packageName) }
+                )
+            }
             _events.emit(UiEvent.ShowMessage("${s.sweepSuccessPrefix} $count ${s.sweepSuccessSuffix}"))
+            delay(250)
             refreshProcessesInternal()
         }
     }
@@ -479,15 +810,18 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         if (selected.isEmpty()) return
         viewModelScope.launch {
             val appsMap = _uiState.value.apps.associateBy { it.packageName }
+            val now = System.currentTimeMillis()
+            val strictMode = settings.value.strictGuardMode
+            val semiFreeze = settings.value.semiFreezeMode
+            privilegeExecutor.batchEnforceBackgroundGuard(
+                packages = selected,
+                forceStop = true,
+                strictMode = strictMode,
+                semiFreeze = semiFreeze
+            )
             selected.forEach { pkg ->
                 val app = appsMap[pkg] ?: return@forEach
-                privilegeExecutor.applyBackgroundRestriction(
-                    packageName = pkg,
-                    restrict = true,
-                    blockBoot = true,
-                    deepSleep = true,
-                    forceStop = true
-                )
+                lastAutoSweepAt[pkg] = now
                 dao.upsertPolicy(
                     BackgroundPolicyEntity(
                         packageName = pkg,
@@ -496,7 +830,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         blockBootAutoStart = true,
                         deepSleepBucket = true,
                         executionMethod = _uiState.value.privilegeMode.name,
-                        updatedAt = System.currentTimeMillis(),
+                        updatedAt = now,
                         sweepCount = 1
                     )
                 )
@@ -510,7 +844,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 )
             )
             clearBatchSelection()
-            val script = privilegeExecutor.buildBatchBackgroundGuardScript(selected)
+            val script = privilegeExecutor.buildBatchBackgroundGuardScript(
+                packages = selected,
+                strictMode = strictMode,
+                semiFreeze = semiFreeze
+            )
             val isPrivileged = _uiState.value.privilegeMode == PrivilegeMode.ROOT ||
                 _uiState.value.privilegeMode == PrivilegeMode.SHIZUKU_GRANTED
             if (!isPrivileged) {
@@ -527,13 +865,18 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 val via = if (_uiState.value.privilegeMode == PrivilegeMode.SHIZUKU_GRANTED) "Shizuku" else "Root"
                 _events.emit(UiEvent.ShowMessage("${selected.size} aplikasi berhasil dibatasi via $via."))
             }
+            delay(250)
             refreshProcessesInternal()
         }
     }
 
     fun openBatchAdbScriptDialog() {
         val pkgs = policies.value.filter { it.restrictBackground }.map { it.packageName }
-        val script = privilegeExecutor.buildBatchBackgroundGuardScript(pkgs)
+        val script = privilegeExecutor.buildBatchBackgroundGuardScript(
+            packages = pkgs,
+            strictMode = settings.value.strictGuardMode,
+            semiFreeze = settings.value.semiFreezeMode
+        )
         _uiState.update {
             it.copy(
                 commandDialog = CommandSheetState(
@@ -546,7 +889,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun showAdbCommandForApp(app: ManagedAppInfo) {
-        val cmd = privilegeExecutor.buildDisableBackgroundCommands(app.packageName)
+        val cmd = privilegeExecutor.buildDisableBackgroundCommands(
+            packageName = app.packageName,
+            strictMode = settings.value.strictGuardMode,
+            semiFreeze = settings.value.semiFreezeMode
+        )
         _uiState.update {
             it.copy(
                 commandDialog = CommandSheetState(
@@ -557,6 +904,279 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 )
             )
         }
+    }
+
+    fun optimizeDeviceRam() {
+        if (_uiState.value.isOptimizingRam) return
+        viewModelScope.launch {
+            val s = resolveAppStrings(settings.value.language)
+            _uiState.update { it.copy(isOptimizingRam = true) }
+            // Also trim Quell's own bitmap cache first
+            AppIconMemoryCache.trimToHalf()
+
+            val restrictedPkgs = policies.value.filter { it.restrictBackground }.map { it.packageName }
+            val userRunningPkgs = _uiState.value.processes
+                .asSequence()
+                .filter { !it.isLinuxRawProcess && !it.isSystem && it.packageName != ownPackageName }
+                .map { it.packageName }
+                .distinct()
+                .toList()
+
+            val (freedKb, sweptCount) = privilegeExecutor.optimizeDeviceRam(
+                restrictedPackages = restrictedPkgs,
+                otherUserPackages = userRunningPkgs,
+                strictMode = settings.value.strictGuardMode,
+                semiFreeze = settings.value.semiFreezeMode
+            )
+
+            val freshSnapshot = telemetryReader.readSnapshot()
+            val msg = if (freedKb >= 1024L) {
+                val formatted = FormatUtils.formatBytes(freedKb * 1024L, settings.value.sizeUnit)
+                "${s.ramCleanedPrefix} $formatted ($sweptCount app)"
+            } else {
+                s.ramCleanedNoDelta
+            }
+            dao.insertLog(
+                ActionLogEntity(
+                    packageName = "ram_cleaner",
+                    actionType = "RAM_CLEAN",
+                    summary = msg,
+                    success = true
+                )
+            )
+            _uiState.update {
+                it.copy(
+                    isOptimizingRam = false,
+                    telemetry = freshSnapshot
+                )
+            }
+            _events.emit(UiEvent.ShowMessage(msg))
+            refreshProcessesInternal()
+        }
+    }
+
+    fun setGuardServiceEnabled(enabled: Boolean) {
+        viewModelScope.launch {
+            val s = resolveAppStrings(settings.value.language)
+            prefsRepo.setGuardServiceEnabled(enabled)
+            if (enabled) {
+                privilegeExecutor.whitelistQuellKeepAlive()
+                GuardMonitorService.startByUser(getApplication())
+                _events.emit(UiEvent.ShowMessage(s.guardServiceStartedToast))
+            } else {
+                GuardMonitorService.stopByUser(getApplication())
+                _events.emit(UiEvent.ShowMessage(s.guardServiceStoppedToast))
+            }
+        }
+    }
+
+    fun setSemiFreezeMode(enabled: Boolean) {
+        viewModelScope.launch {
+            val s = resolveAppStrings(settings.value.language)
+            prefsRepo.setSemiFreezeMode(enabled)
+            val restrictedPkgs = policies.value.filter { it.restrictBackground }.map { it.packageName }
+            if (restrictedPkgs.isNotEmpty() && privilegeExecutor.hasActivePrivilege()) {
+                if (enabled) {
+                    privilegeExecutor.batchEnforceBackgroundGuard(
+                        packages = restrictedPkgs,
+                        forceStop = true,
+                        strictMode = settings.value.strictGuardMode,
+                        semiFreeze = true,
+                        forceReapplySemiFreeze = true
+                    )
+                    _events.emit(UiEvent.ShowMessage(s.semiFreezeEnabledToast))
+                } else {
+                    privilegeExecutor.restoreSemiFreezeForPackages(restrictedPkgs)
+                    _events.emit(UiEvent.ShowMessage(s.semiFreezeDisabledToast))
+                }
+                refreshProcessesInternal()
+            }
+        }
+    }
+
+    fun setGuardWatchdogIntervalMin(minutes: Int) {
+        viewModelScope.launch {
+            prefsRepo.setGuardWatchdogIntervalMin(minutes)
+            GuardMonitorService.reloadConfigIfRunning(getApplication())
+        }
+    }
+
+    fun setStrictGuardMode(enabled: Boolean) {
+        viewModelScope.launch {
+            prefsRepo.setStrictGuardMode(enabled)
+            if (enabled && privilegeExecutor.hasActivePrivilege()) {
+                val restrictedPkgs = policies.value.filter { it.restrictBackground }.map { it.packageName }
+                if (restrictedPkgs.isNotEmpty()) {
+                    privilegeExecutor.batchEnforceBackgroundGuard(
+                        packages = restrictedPkgs,
+                        forceStop = true,
+                        strictMode = true,
+                        semiFreeze = settings.value.semiFreezeMode
+                    )
+                    refreshProcessesInternal()
+                }
+            }
+        }
+    }
+
+    // ---- Quell Lockdown Mode (Whitelist Default-Deny) ----
+    fun openLockdownSheet() {
+        lockdownController.readSnapshot()
+        _uiState.update { it.copy(lockdown = it.lockdown.copy(showSelectorSheet = true)) }
+    }
+
+    fun dismissLockdownSheet() {
+        if (_uiState.value.lockdown.isTransitioning) return
+        _uiState.update { it.copy(lockdown = it.lockdown.copy(showSelectorSheet = false)) }
+    }
+
+    fun toggleLockdownWhitelist(packageName: String) {
+        viewModelScope.launch {
+            val snap = lockdownController.toggleWhitelistPackageLive(packageName)
+            _uiState.update { state ->
+                state.copy(
+                    lockdown = state.lockdown.copy(
+                        whitelistedPackages = snap.whitelistedPackages,
+                        suspendedCount = snap.suspendedByLockdown.size,
+                        safeListPackages = snap.safeListPackages
+                    )
+                )
+            }
+        }
+    }
+
+    fun clearLockdownWhitelist() {
+        viewModelScope.launch {
+            val snap = withContext(Dispatchers.IO) {
+                lockdownController.setWhitelistedPackages(emptySet())
+            }
+            _uiState.update { state ->
+                state.copy(lockdown = state.lockdown.copy(whitelistedPackages = snap.whitelistedPackages))
+            }
+        }
+    }
+
+    fun onToggleLockdownMaster(enable: Boolean) {
+        if (enable) {
+            activateLockdown()
+        } else {
+            requestExitLockdown()
+        }
+    }
+
+    fun activateLockdown() {
+        if (_uiState.value.lockdown.isTransitioning) return
+        viewModelScope.launch {
+            val s = resolveAppStrings(settings.value.language)
+            privilegeExecutor.detectPrivilegeMode(forceRefresh = true)
+            if (!privilegeExecutor.hasActivePrivilege()) {
+                _events.emit(UiEvent.ShowMessage(s.lockdownNeedPrivilegeToast))
+                openPrivilegePrompt()
+                return@launch
+            }
+            _uiState.update {
+                it.copy(
+                    lockdown = it.lockdown.copy(
+                        isTransitioning = true,
+                        isSuspending = true,
+                        progressCurrent = 0,
+                        progressTotal = 0
+                    )
+                )
+            }
+            val result = lockdownController.enterLockdown { cur, tot ->
+                _uiState.update {
+                    it.copy(
+                        lockdown = it.lockdown.copy(
+                            progressCurrent = cur,
+                            progressTotal = tot
+                        )
+                    )
+                }
+            }
+            dao.insertLog(
+                ActionLogEntity(
+                    packageName = "quell_lockdown",
+                    actionType = "LOCKDOWN_ON",
+                    summary = "${s.lockdownActivatedToastPrefix} ${result.affectedCount} ${s.lockdownActivatedToastSuffix}",
+                    success = result.success
+                )
+            )
+            _uiState.update {
+                it.copy(
+                    lockdown = it.lockdown.copy(
+                        isTransitioning = false,
+                        showSelectorSheet = false
+                    )
+                )
+            }
+            if (result.success) {
+                _events.emit(UiEvent.ShowMessage("${s.lockdownActivatedToastPrefix} ${result.affectedCount} ${s.lockdownActivatedToastSuffix}"))
+                lockdownController.launchLockdownHomeDisplay()
+            } else if (result.needsPrivilege) {
+                _events.emit(UiEvent.ShowMessage(s.lockdownNeedPrivilegeToast))
+                openPrivilegePrompt()
+            }
+        }
+    }
+
+    fun requestExitLockdown() {
+        if (_uiState.value.lockdown.isTransitioning) return
+        _uiState.update { it.copy(lockdown = it.lockdown.copy(showExitConfirmDialog = true)) }
+    }
+
+    fun dismissExitLockdownConfirm() {
+        _uiState.update { it.copy(lockdown = it.lockdown.copy(showExitConfirmDialog = false)) }
+    }
+
+    fun confirmExitLockdown() {
+        if (_uiState.value.lockdown.isTransitioning) return
+        viewModelScope.launch {
+            val s = resolveAppStrings(settings.value.language)
+            _uiState.update {
+                it.copy(
+                    lockdown = it.lockdown.copy(
+                        showExitConfirmDialog = false,
+                        isTransitioning = true,
+                        isSuspending = false,
+                        progressCurrent = 0,
+                        progressTotal = 0
+                    )
+                )
+            }
+            val result = lockdownController.exitLockdown { cur, tot ->
+                _uiState.update {
+                    it.copy(
+                        lockdown = it.lockdown.copy(
+                            progressCurrent = cur,
+                            progressTotal = tot
+                        )
+                    )
+                }
+            }
+            val msg = if (result.needsPrivilege) {
+                s.lockdownExitedNoPrivToast
+            } else {
+                "${s.lockdownExitedToastPrefix} ${result.affectedCount} ${s.lockdownExitedToastSuffix}"
+            }
+            dao.insertLog(
+                ActionLogEntity(
+                    packageName = "quell_lockdown",
+                    actionType = "LOCKDOWN_OFF",
+                    summary = msg,
+                    success = result.success
+                )
+            )
+            _uiState.update {
+                it.copy(lockdown = it.lockdown.copy(isTransitioning = false))
+            }
+            _events.emit(UiEvent.ShowMessage(msg))
+            refreshProcessesInternal()
+        }
+    }
+
+    fun openLockdownHomeDisplay() {
+        lockdownController.launchLockdownHomeDisplay()
     }
 
     // ---- Process & App Actions ----
@@ -571,6 +1191,15 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     success = res.success
                 )
             )
+            if (res.success && !res.needsSystemSettingsFallback) {
+                _uiState.update { state ->
+                    state.copy(
+                        processes = state.processes.filterNot {
+                            it.pid == process.pid || (!process.isLinuxRawProcess && it.packageName == process.packageName)
+                        }
+                    )
+                }
+            }
             if (res.needsSystemSettingsFallback && res.adbCommand != null) {
                 _uiState.update {
                     it.copy(
@@ -585,6 +1214,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             } else {
                 _events.emit(UiEvent.ShowMessage(res.message))
             }
+            delay(300)
             refreshProcessesInternal()
         }
     }
@@ -620,11 +1250,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun toggleAppEnabled(app: ManagedAppInfo) {
         viewModelScope.launch {
-            val res = privilegeExecutor.setAppDisabled(app.packageName, disable = app.isEnabled)
+            val willDisable = app.isEnabled
+            val res = privilegeExecutor.setAppDisabled(app.packageName, disable = willDisable)
             dao.insertLog(
                 ActionLogEntity(
                     packageName = app.packageName,
-                    actionType = if (app.isEnabled) "DISABLE_APP" else "ENABLE_APP",
+                    actionType = if (willDisable) "DISABLE_APP" else "ENABLE_APP",
                     summary = "${app.appLabel}: ${res.title}",
                     success = res.success
                 )
@@ -641,8 +1272,32 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     )
                 }
             } else {
+                if (res.success) {
+                    // Immediately flip isEnabled in state so "Bekukan" turns into "Cairkan" right away
+                    _uiState.update { state ->
+                        state.copy(
+                            apps = state.apps.map { item ->
+                                if (item.packageName == app.packageName) {
+                                    item.copy(
+                                        isEnabled = !willDisable,
+                                        isStopped = if (willDisable) true else item.isStopped
+                                    )
+                                } else item
+                            },
+                            inspectedAppDetail = state.inspectedAppDetail?.let { detail ->
+                                if (detail.packageName == app.packageName) {
+                                    detail.copy(
+                                        isEnabled = !willDisable,
+                                        isStopped = if (willDisable) true else detail.isStopped
+                                    )
+                                } else detail
+                            }
+                        )
+                    }
+                }
                 _events.emit(UiEvent.ShowMessage(res.message))
-                refreshPrivilegeAndApps()
+                delay(250)
+                refreshPrivilegeAndApps(showLoadingSpinner = false)
             }
         }
     }
@@ -683,7 +1338,26 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 }
             } else {
                 _events.emit(UiEvent.ShowMessage(res.message))
-                refreshPrivilegeAndApps()
+                if (_uiState.value.inspectedAppPackage == app.packageName) {
+                    val base = _uiState.value.apps.firstOrNull { it.packageName == app.packageName } ?: app
+                    val updated = inspector.loadAppFullDetail(base)
+                    _uiState.update { state ->
+                        state.copy(
+                            inspectedAppDetail = updated,
+                            apps = state.apps.map { item ->
+                                if (item.packageName == app.packageName) {
+                                    item.copy(
+                                        permissionCount = updated.permissionCount,
+                                        grantedPermissionCount = updated.grantedPermissionCount
+                                    )
+                                } else item
+                            }
+                        )
+                    }
+                }
+                if (activeTabRoute == "permissions") {
+                    loadPermissionsTabInternal()
+                }
             }
         }
     }

@@ -7,6 +7,7 @@ import android.content.IntentFilter
 import android.net.TrafficStats
 import android.os.BatteryManager
 import android.os.Build
+import android.os.Debug
 import android.os.Environment
 import android.os.PowerManager
 import android.os.Process
@@ -14,7 +15,27 @@ import android.os.StatFs
 import android.os.SystemClock
 import java.io.File
 
+/**
+ * Allocation-conscious system telemetry reader.
+ * Caches system service handles, IntentFilter, static CPU max frequencies, thermal sensor path,
+ * and pre-compiled regexes so live monitoring creates minimal GC pressure and RAM churn.
+ */
 class SystemTelemetryReader(private val context: Context) {
+
+    private val activityManager = context.getSystemService(Context.ACTIVITY_SERVICE) as ActivityManager
+    private val powerManager = context.getSystemService(Context.POWER_SERVICE) as? PowerManager
+    private val batteryFilter = IntentFilter(Intent.ACTION_BATTERY_CHANGED)
+    private val reusableMemInfo = ActivityManager.MemoryInfo()
+    private val dataDirPath = Environment.getDataDirectory().path
+
+    private val coreCount: Int = Runtime.getRuntime().availableProcessors().coerceAtLeast(1)
+    private val cachedMaxMhz = IntArray(coreCount) { -1 }
+    private var thermalFileResolved = false
+    private var cachedThermalTempFile: File? = null
+
+    private var cachedStorageTotal: Long = 0L
+    private var cachedStorageUsed: Long = 0L
+    private var storageTickCounter: Int = 0
 
     private var lastCpuTotal: Long = 0L
     private var lastCpuIdle: Long = 0L
@@ -27,25 +48,25 @@ class SystemTelemetryReader(private val context: Context) {
         val nowMs = SystemClock.elapsedRealtime()
         val deltaMs = if (lastSampleWallTimeMs > 0L) (nowMs - lastSampleWallTimeMs).coerceAtLeast(250L) else 1000L
 
-        val coreCount = Runtime.getRuntime().availableProcessors().coerceAtLeast(1)
         val coreList = readCpuCores(coreCount)
         val (cpuPercent, cpuSource) = readCpuUtilization(coreList, deltaMs)
 
         // Memory & Swap
-        val activityManager = context.getSystemService(Context.ACTIVITY_SERVICE) as ActivityManager
-        val memInfo = ActivityManager.MemoryInfo()
-        activityManager.getMemoryInfo(memInfo)
-
+        activityManager.getMemoryInfo(reusableMemInfo)
         val memFileStats = readProcMemInfo()
-        val totalRam = memFileStats.totalRamBytes.takeIf { it > 0L } ?: memInfo.totalMem
-        val availRam = memFileStats.availableRamBytes.takeIf { it > 0L } ?: memInfo.availMem
+        val totalRam = memFileStats.totalRamBytes.takeIf { it > 0L } ?: reusableMemInfo.totalMem
+        val availRam = memFileStats.availableRamBytes.takeIf { it > 0L } ?: reusableMemInfo.availMem
         val usedRam = (totalRam - availRam).coerceAtLeast(0L)
 
-        // Storage
-        val statFs = StatFs(Environment.getDataDirectory().path)
-        val totalStorage = statFs.totalBytes
-        val availStorage = statFs.availableBytes
-        val usedStorage = (totalStorage - availStorage).coerceAtLeast(0L)
+        // Storage (refreshed once every 6 ticks to avoid unnecessary StatFs syscalls)
+        if (cachedStorageTotal == 0L || storageTickCounter % 6 == 0) {
+            runCatching {
+                val statFs = StatFs(dataDirPath)
+                cachedStorageTotal = statFs.totalBytes
+                cachedStorageUsed = (statFs.totalBytes - statFs.availableBytes).coerceAtLeast(0L)
+            }
+        }
+        storageTickCounter++
 
         // Network RX/TX
         val currentRx = TrafficStats.getTotalRxBytes()
@@ -60,7 +81,7 @@ class SystemTelemetryReader(private val context: Context) {
         if (currentTx >= 0L) lastTxBytes = currentTx
 
         // Battery & Thermal
-        val batteryIntent = context.registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
+        val batteryIntent = context.registerReceiver(null, batteryFilter)
         val level = batteryIntent?.getIntExtra(BatteryManager.EXTRA_LEVEL, -1) ?: -1
         val scale = batteryIntent?.getIntExtra(BatteryManager.EXTRA_SCALE, 100) ?: 100
         val batteryPct = if (level >= 0 && scale > 0) (level * 100) / scale else 0
@@ -71,7 +92,6 @@ class SystemTelemetryReader(private val context: Context) {
             status == BatteryManager.BATTERY_STATUS_FULL
 
         val thermalLabel = readThermalStatusLabel()
-
         lastSampleWallTimeMs = nowMs
 
         return SystemTelemetry(
@@ -83,11 +103,11 @@ class SystemTelemetryReader(private val context: Context) {
             ramTotalBytes = totalRam,
             ramUsedBytes = usedRam,
             ramAvailableBytes = availRam,
-            ramLowMemory = memInfo.lowMemory,
+            ramLowMemory = reusableMemInfo.lowMemory,
             swapTotalBytes = memFileStats.swapTotalBytes,
             swapUsedBytes = (memFileStats.swapTotalBytes - memFileStats.swapFreeBytes).coerceAtLeast(0L),
-            storageTotalBytes = totalStorage,
-            storageUsedBytes = usedStorage,
+            storageTotalBytes = cachedStorageTotal,
+            storageUsedBytes = cachedStorageUsed,
             netRxBytesPerSec = rxRate,
             netTxBytesPerSec = txRate,
             batteryPercent = batteryPct,
@@ -98,12 +118,22 @@ class SystemTelemetryReader(private val context: Context) {
         )
     }
 
+    /**
+     * Reads Quell's own live process PSS (Proportional Set Size) in bytes.
+     */
+    fun readOwnAppPssBytes(): Long {
+        val pssKb = runCatching { Debug.getPss() }.getOrDefault(0L)
+        if (pssKb > 0L) return pssKb * 1024L
+        val rt = Runtime.getRuntime()
+        return (rt.totalMemory() - rt.freeMemory()).coerceAtLeast(0L)
+    }
+
     private fun readCpuUtilization(cores: List<CpuCoreTelemetry>, deltaMs: Long): Pair<Float, String> {
         // 1. Try /proc/stat directly (works on Root / older Android / permissive kernels)
         try {
             val line = File("/proc/stat").bufferedReader().use { it.readLine() }
             if (line != null && line.startsWith("cpu ")) {
-                val parts = line.trim().split(Regex("\\s+")).drop(1).mapNotNull { it.toLongOrNull() }
+                val parts = line.trim().split(WHITESPACE_REGEX).drop(1).mapNotNull { it.toLongOrNull() }
                 if (parts.size >= 4) {
                     val idle = parts[3] + (parts.getOrNull(4) ?: 0L)
                     val total = parts.sum()
@@ -122,18 +152,23 @@ class SystemTelemetryReader(private val context: Context) {
         }
 
         // 2. Try average frequency scaling ratio from sysfs cpuinfo
-        val readableCores = cores.filter { it.maxMhz > 0 && it.currentMhz > 0 }
-        if (readableCores.isNotEmpty()) {
-            val avg = readableCores.map { it.loadPercent }.average().toFloat()
-            return avg.coerceIn(0f, 100f) to "CPU Freq Scaling"
+        var sumLoad = 0f
+        var countReadable = 0
+        for (c in cores) {
+            if (c.maxMhz > 0 && c.currentMhz > 0) {
+                sumLoad += c.loadPercent
+                countReadable++
+            }
+        }
+        if (countReadable > 0) {
+            return (sumLoad / countReadable).coerceIn(0f, 100f) to "CPU Freq Scaling"
         }
 
-        // 3. Fallback: measure real app/process CPU time delta + loadavg if available
+        // 3. Fallback: /proc/loadavg
         try {
-            val loadLine = File("/proc/loadavg").readText().trim().split(Regex("\\s+"))
-            val load1m = loadLine.firstOrNull()?.toFloatOrNull()
+            val loadText = File("/proc/loadavg").readText().trim()
+            val load1m = loadText.substringBefore(' ').toFloatOrNull()
             if (load1m != null) {
-                val coreCount = cores.size.coerceAtLeast(1)
                 val normalized = (load1m / coreCount) * 100f
                 return normalized.coerceIn(0f, 100f) to "/proc/loadavg"
             }
@@ -147,28 +182,36 @@ class SystemTelemetryReader(private val context: Context) {
         return procPct to "Process CPU Time"
     }
 
-    private fun readCpuCores(coreCount: Int): List<CpuCoreTelemetry> {
-        return (0 until coreCount).map { idx ->
+    private fun readCpuCores(count: Int): List<CpuCoreTelemetry> {
+        val list = ArrayList<CpuCoreTelemetry>(count)
+        for (idx in 0 until count) {
             val curKhz = readSysInt("/sys/devices/system/cpu/cpu$idx/cpufreq/scaling_cur_freq")
-            val maxKhz = readSysInt("/sys/devices/system/cpu/cpu$idx/cpufreq/cpuinfo_max_freq")
-                ?: readSysInt("/sys/devices/system/cpu/cpu$idx/cpufreq/scaling_max_freq")
+            var maxMhz = cachedMaxMhz[idx]
+            if (maxMhz < 0) {
+                val maxKhz = readSysInt("/sys/devices/system/cpu/cpu$idx/cpufreq/cpuinfo_max_freq")
+                    ?: readSysInt("/sys/devices/system/cpu/cpu$idx/cpufreq/scaling_max_freq")
+                maxMhz = (maxKhz ?: 0) / 1000
+                cachedMaxMhz[idx] = maxMhz
+            }
             val curMhz = (curKhz ?: 0) / 1000
-            val maxMhz = (maxKhz ?: 0) / 1000
             val loadPct = if (maxMhz > 0 && curMhz > 0) {
                 ((curMhz.toFloat() / maxMhz.toFloat()) * 100f).coerceIn(0f, 100f)
             } else 0f
-            CpuCoreTelemetry(
-                coreIndex = idx,
-                currentMhz = curMhz,
-                maxMhz = maxMhz,
-                loadPercent = loadPct
+            list.add(
+                CpuCoreTelemetry(
+                    coreIndex = idx,
+                    currentMhz = curMhz,
+                    maxMhz = maxMhz,
+                    loadPercent = loadPct
+                )
             )
         }
+        return list
     }
 
     private fun readSysInt(path: String): Int? {
         return try {
-            File(path).readText().trim().toIntOrNull()
+            File(path).bufferedReader().use { it.readLine()?.trim()?.toIntOrNull() }
         } catch (_: Throwable) {
             null
         }
@@ -186,13 +229,17 @@ class SystemTelemetryReader(private val context: Context) {
         var available = 0L
         var swapTotal = 0L
         var swapFree = 0L
+        var found = 0
         try {
-            File("/proc/meminfo").forEachLine { line ->
-                when {
-                    line.startsWith("MemTotal:") -> total = parseKbLineToBytes(line)
-                    line.startsWith("MemAvailable:") -> available = parseKbLineToBytes(line)
-                    line.startsWith("SwapTotal:") -> swapTotal = parseKbLineToBytes(line)
-                    line.startsWith("SwapFree:") -> swapFree = parseKbLineToBytes(line)
+            File("/proc/meminfo").bufferedReader().use { reader ->
+                while (found < 4) {
+                    val line = reader.readLine() ?: break
+                    when {
+                        line.startsWith("MemTotal:") -> { total = parseKbLineToBytes(line); found++ }
+                        line.startsWith("MemAvailable:") -> { available = parseKbLineToBytes(line); found++ }
+                        line.startsWith("SwapTotal:") -> { swapTotal = parseKbLineToBytes(line); found++ }
+                        line.startsWith("SwapFree:") -> { swapFree = parseKbLineToBytes(line); found++ }
+                    }
                 }
             }
         } catch (_: Throwable) {
@@ -201,34 +248,42 @@ class SystemTelemetryReader(private val context: Context) {
     }
 
     private fun parseKbLineToBytes(line: String): Long {
-        val number = line.split(Regex("\\s+")).getOrNull(1)?.toLongOrNull() ?: 0L
-        return number * 1024L
+        val afterColon = line.substringAfter(':', "").trimStart()
+        val numStr = afterColon.substringBefore(' ')
+        return (numStr.toLongOrNull() ?: 0L) * 1024L
     }
 
     private fun readThermalSensorC(): Float? {
-        return try {
-            val thermalDir = File("/sys/class/thermal")
-            val zones = thermalDir.listFiles { f -> f.name.startsWith("thermal_zone") } ?: return null
-            for (zone in zones.take(8)) {
-                val type = runCatching { File(zone, "type").readText().trim().lowercase() }.getOrNull().orEmpty()
-                if (type.contains("cpu") || type.contains("soc") || type.contains("tsens")) {
-                    val raw = runCatching { File(zone, "temp").readText().trim().toFloatOrNull() }.getOrNull()
-                    if (raw != null && raw > 0f) {
-                        val celsius = if (raw > 1000f) raw / 1000f else raw
-                        if (celsius in 15f..115f) return celsius
+        if (!thermalFileResolved) {
+            thermalFileResolved = true
+            runCatching {
+                val zones = File("/sys/class/thermal").listFiles { f -> f.name.startsWith("thermal_zone") }
+                if (zones != null) {
+                    for (zone in zones.take(8)) {
+                        val type = runCatching { File(zone, "type").readText().trim().lowercase() }.getOrNull().orEmpty()
+                        if (type.contains("cpu") || type.contains("soc") || type.contains("tsens")) {
+                            val tempFile = File(zone, "temp")
+                            if (tempFile.canRead()) {
+                                cachedThermalTempFile = tempFile
+                                break
+                            }
+                        }
                     }
                 }
             }
-            null
-        } catch (_: Throwable) {
-            null
         }
+        val tempFile = cachedThermalTempFile ?: return null
+        return runCatching {
+            val raw = tempFile.bufferedReader().use { it.readLine()?.trim()?.toFloatOrNull() } ?: return@runCatching null
+            if (raw <= 0f) return@runCatching null
+            val celsius = if (raw > 1000f) raw / 1000f else raw
+            if (celsius in 15f..115f) celsius else null
+        }.getOrNull()
     }
 
     private fun readThermalStatusLabel(): String {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            val pm = context.getSystemService(Context.POWER_SERVICE) as? PowerManager
-            return when (pm?.currentThermalStatus) {
+            return when (powerManager?.currentThermalStatus) {
                 PowerManager.THERMAL_STATUS_NONE -> "Normal"
                 PowerManager.THERMAL_STATUS_LIGHT -> "Hangat"
                 PowerManager.THERMAL_STATUS_MODERATE -> "Moderat"
@@ -240,5 +295,9 @@ class SystemTelemetryReader(private val context: Context) {
             }
         }
         return "Normal"
+    }
+
+    companion object {
+        private val WHITESPACE_REGEX = Regex("\\s+")
     }
 }

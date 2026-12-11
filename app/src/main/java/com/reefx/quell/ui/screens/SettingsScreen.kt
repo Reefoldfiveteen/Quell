@@ -20,16 +20,9 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowRight
-import androidx.compose.material.icons.rounded.AdminPanelSettings
-import androidx.compose.material.icons.rounded.Bolt
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.CheckCircle
-import androidx.compose.material.icons.rounded.DeleteSweep
-import androidx.compose.material.icons.rounded.Language
-import androidx.compose.material.icons.rounded.LockOpen
-import androidx.compose.material.icons.rounded.QueryStats
 import androidx.compose.material.icons.rounded.Refresh
-import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
@@ -65,6 +58,7 @@ import com.reefx.quell.ui.i18n.AppLanguage
 import com.reefx.quell.ui.i18n.LocalAppStrings
 import com.reefx.quell.ui.theme.LocalTelemetryColors
 import com.reefx.quell.ui.theme.MonoFontFamily
+import com.reefx.quell.ui.theme.QuellIcons
 
 @Composable
 fun SettingsScreen(
@@ -83,7 +77,11 @@ fun SettingsScreen(
     onRequestRoot: () -> Unit,
     onRescanPrivilege: () -> Unit,
     onOpenUsageAccess: () -> Unit,
-    onClearLogs: () -> Unit
+    onClearLogs: () -> Unit,
+    onTrimQuellMemory: () -> Unit,
+    onToggleGuardService: (Boolean) -> Unit,
+    onToggleSemiFreeze: (Boolean) -> Unit,
+    onOpenBatteryOptimization: () -> Unit
 ) {
     val sem = LocalTelemetryColors.current
     val s = LocalAppStrings.current
@@ -111,7 +109,7 @@ fun SettingsScreen(
                     horizontalArrangement = Arrangement.spacedBy(12.dp)
                 ) {
                     Icon(
-                        imageVector = Icons.Rounded.LockOpen,
+                        imageVector = QuellIcons.LockOpen,
                         contentDescription = null,
                         tint = MaterialTheme.colorScheme.primary,
                         modifier = Modifier.size(28.dp)
@@ -147,7 +145,7 @@ fun SettingsScreen(
                     horizontalArrangement = Arrangement.spacedBy(12.dp)
                 ) {
                     Icon(
-                        imageVector = Icons.Rounded.Language,
+                        imageVector = QuellIcons.Language,
                         contentDescription = s.languageSectionTitle,
                         tint = MaterialTheme.colorScheme.primary,
                         modifier = Modifier.size(24.dp)
@@ -239,7 +237,7 @@ fun SettingsScreen(
                                 imageVector = if (state.shizukuStatus == ShizukuStatus.GRANTED) {
                                     Icons.Rounded.CheckCircle
                                 } else {
-                                    Icons.Rounded.Bolt
+                                    QuellIcons.Bolt
                                 },
                                 contentDescription = "Shizuku",
                                 tint = if (state.shizukuStatus == ShizukuStatus.GRANTED) sem.success else MaterialTheme.colorScheme.primary,
@@ -271,7 +269,7 @@ fun SettingsScreen(
                                 .weight(1f)
                                 .testTag("settings_request_shizuku_button")
                         ) {
-                            Icon(Icons.Rounded.Bolt, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Icon(QuellIcons.Bolt, contentDescription = null, modifier = Modifier.size(16.dp))
                             Spacer(modifier = Modifier.width(6.dp))
                             Text(shizukuButtonText, maxLines = 1)
                         }
@@ -289,7 +287,7 @@ fun SettingsScreen(
                                     strokeWidth = 2.dp
                                 )
                             } else {
-                                Icon(Icons.Rounded.AdminPanelSettings, contentDescription = null, modifier = Modifier.size(16.dp))
+                                Icon(QuellIcons.AdminPanelSettings, contentDescription = null, modifier = Modifier.size(16.dp))
                             }
                             Spacer(modifier = Modifier.width(6.dp))
                             Text(s.requestRootButton, maxLines = 1)
@@ -314,13 +312,174 @@ fun SettingsScreen(
                                 .weight(1f)
                                 .testTag("open_usage_access_button")
                         ) {
-                            Icon(Icons.Rounded.QueryStats, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Icon(QuellIcons.QueryStats, contentDescription = null, modifier = Modifier.size(16.dp))
                             Spacer(modifier = Modifier.width(6.dp))
                             Text(
                                 if (state.hasUsageAccess) s.usageActiveButton else s.usageGrantButton,
                                 maxLines = 1
                             )
                         }
+                    }
+                }
+            }
+        }
+
+        // Quell Own RAM Footprint & Cache Control
+        item(key = "quell_memory_card") {
+            Surface(
+                shape = RoundedCornerShape(16.dp),
+                color = MaterialTheme.colorScheme.surface,
+                border = BorderStroke(1.dp, sem.cardBorder)
+            ) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(16.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Icon(
+                                imageVector = QuellIcons.Memory,
+                                contentDescription = s.quellRamTitle,
+                                tint = sem.ramAccent,
+                                modifier = Modifier.size(22.dp)
+                            )
+                            Spacer(modifier = Modifier.width(10.dp))
+                            Column {
+                                Text(s.quellRamTitle, style = MaterialTheme.typography.titleMedium)
+                                Text(
+                                    text = s.quellRamSubtitle,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                        }
+                        Spacer(modifier = Modifier.width(8.dp))
+                        StatusPill(
+                            text = if (state.quellRamBytes > 0L) {
+                                FormatUtils.formatBytes(state.quellRamBytes, settings.sizeUnit)
+                            } else {
+                                "—"
+                            },
+                            accent = sem.ramAccent
+                        )
+                    }
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = "${s.quellIconCacheLabel}: ${state.quellIconCacheKb} KB / 1024 KB",
+                            style = MaterialTheme.typography.labelMedium.copy(fontFamily = MonoFontFamily),
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                        OutlinedButton(
+                            onClick = onTrimQuellMemory,
+                            modifier = Modifier.testTag("trim_quell_ram_button")
+                        ) {
+                            Icon(
+                                imageVector = QuellIcons.CleaningServices,
+                                contentDescription = null,
+                                modifier = Modifier.size(16.dp)
+                            )
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text(s.trimQuellRamButton, maxLines = 1)
+                        }
+                    }
+                }
+            }
+        }
+
+        // Keep-Alive Service & Semi-Freeze Controls (synced with Dashboard)
+        item(key = "keep_alive_service_card") {
+            Surface(
+                shape = RoundedCornerShape(16.dp),
+                color = MaterialTheme.colorScheme.surface,
+                border = BorderStroke(1.dp, sem.cardBorder)
+            ) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(16.dp),
+                    verticalArrangement = Arrangement.spacedBy(12.dp)
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Icon(
+                                imageVector = QuellIcons.Shield,
+                                contentDescription = s.guardWatchdogTitle,
+                                tint = if (state.isGuardServiceRunning) sem.success else MaterialTheme.colorScheme.primary,
+                                modifier = Modifier.size(22.dp)
+                            )
+                            Spacer(modifier = Modifier.width(10.dp))
+                            Column {
+                                Text(s.guardWatchdogTitle, style = MaterialTheme.typography.titleMedium)
+                                Text(
+                                    text = s.guardWatchdogDesc,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                        }
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Switch(
+                            checked = settings.guardServiceEnabled || state.isGuardServiceRunning,
+                            onCheckedChange = onToggleGuardService,
+                            modifier = Modifier.testTag("settings_keep_alive_switch")
+                        )
+                    }
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(s.semiFreezeTitle, style = MaterialTheme.typography.titleSmall)
+                            Text(
+                                text = s.semiFreezeDesc,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Switch(
+                            checked = settings.semiFreezeMode,
+                            onCheckedChange = onToggleSemiFreeze,
+                            modifier = Modifier.testTag("settings_semi_freeze_switch")
+                        )
+                    }
+
+                    OutlinedButton(
+                        onClick = onOpenBatteryOptimization,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("settings_battery_unrestricted_button")
+                    ) {
+                        Icon(
+                            imageVector = QuellIcons.BatteryStd,
+                            contentDescription = null,
+                            modifier = Modifier.size(16.dp)
+                        )
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text(s.keepAliveBatteryButton, maxLines = 1)
                     }
                 }
             }
@@ -341,7 +500,7 @@ fun SettingsScreen(
                 ) {
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         Icon(
-                            imageVector = Icons.Rounded.Tune,
+                            imageVector = QuellIcons.Tune,
                             contentDescription = null,
                             tint = MaterialTheme.colorScheme.primary,
                             modifier = Modifier.size(20.dp)
@@ -485,7 +644,7 @@ fun SettingsScreen(
                         onClick = onClearLogs,
                         modifier = Modifier.testTag("clear_logs_button")
                     ) {
-                        Icon(Icons.Rounded.DeleteSweep, contentDescription = s.clearLogsDesc)
+                        Icon(QuellIcons.DeleteSweep, contentDescription = s.clearLogsDesc)
                     }
                 }
             }
@@ -563,7 +722,7 @@ private fun LanguagePickerDialog(
         onDismissRequest = onDismiss,
         icon = {
             Icon(
-                imageVector = Icons.Rounded.Language,
+                imageVector = QuellIcons.Language,
                 contentDescription = null,
                 tint = MaterialTheme.colorScheme.primary
             )

@@ -38,36 +38,52 @@ class AppInspectorRepository(
             resolved.mapNotNull { it.activityInfo?.packageName }.toSet()
         }.getOrDefault(emptySet())
 
-        // Discover visible packages via installed packages + launcher + boot queries
+        // When Shizuku/Root is active, read exact OS disabled-package list so frozen apps never disappear
+        val disabledByPm = if (privilegeExecutor.hasActivePrivilege()) {
+            val (ok, out) = privilegeExecutor.runPrivilegedCommand("pm list packages -d")
+            if (ok && out.isNotBlank()) {
+                out.lines()
+                    .mapNotNull { line ->
+                        val t = line.trim()
+                        if (t.startsWith("package:")) t.removePrefix("package:").trim() else null
+                    }
+                    .toSet()
+            } else {
+                emptySet()
+            }
+        } else {
+            emptySet()
+        }
+
+        // Discover visible packages via installed packages + launcher (including disabled/frozen) + boot queries
         val packageNames = linkedSetOf<String>()
+        val matchDisabledFlags = PackageManager.MATCH_DISABLED_COMPONENTS or
+            PackageManager.MATCH_DISABLED_UNTIL_USED_COMPONENTS
         runCatching {
             val installed = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                pm.getInstalledPackages(PackageManager.PackageInfoFlags.of(0L))
+                pm.getInstalledPackages(PackageManager.PackageInfoFlags.of(matchDisabledFlags.toLong()))
             } else {
                 @Suppress("DEPRECATION")
-                pm.getInstalledPackages(0)
+                pm.getInstalledPackages(matchDisabledFlags)
             }
             installed.forEach { packageNames.add(it.packageName) }
         }
         runCatching {
             val mainIntent = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
             val activities = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                pm.queryIntentActivities(mainIntent, PackageManager.ResolveInfoFlags.of(0L))
+                pm.queryIntentActivities(mainIntent, PackageManager.ResolveInfoFlags.of(matchDisabledFlags.toLong()))
             } else {
                 @Suppress("DEPRECATION")
-                pm.queryIntentActivities(mainIntent, 0)
+                pm.queryIntentActivities(mainIntent, matchDisabledFlags)
             }
             activities.forEach { it.activityInfo?.packageName?.let(packageNames::add) }
         }
         packageNames.addAll(bootReceivers)
+        packageNames.addAll(disabledByPm)
 
-        val flags = PackageManager.GET_PERMISSIONS or
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-                PackageManager.GET_SIGNING_CERTIFICATES
-            } else {
-                @Suppress("DEPRECATION")
-                PackageManager.GET_SIGNATURES
-            }
+        // Lightweight scan: omit GET_SIGNING_CERTIFICATES & discard permission object arrays
+        // so Quell does not retain thousands of permission objects + X.509 certs in RAM.
+        val flags = PackageManager.GET_PERMISSIONS or matchDisabledFlags
 
         packageNames.mapNotNull { pkg ->
             try {
@@ -77,24 +93,139 @@ class AppInspectorRepository(
                     @Suppress("DEPRECATION")
                     pm.getPackageInfo(pkg, flags)
                 }
-                toManagedAppInfo(info, bootReceivers.contains(pkg), policies[pkg])
+                toManagedAppInfo(
+                    info = info,
+                    hasBootReceiver = bootReceivers.contains(pkg),
+                    policy = policies[pkg],
+                    isDisabledByPm = disabledByPm.contains(pkg)
+                )
             } catch (_: Throwable) {
                 null
             }
         }.sortedBy { it.appLabel.lowercase() }
     }
 
+    /**
+     * Loads full permissions & SHA-256 signing certificate on-demand for a single inspected app
+     * instead of retaining certificate/permission data for hundreds of apps in RAM.
+     */
+    suspend fun loadAppFullDetail(app: ManagedAppInfo): ManagedAppInfo = withContext(Dispatchers.IO) {
+        try {
+            val matchDisabledFlags = PackageManager.MATCH_DISABLED_COMPONENTS or
+                PackageManager.MATCH_DISABLED_UNTIL_USED_COMPONENTS
+            val flags = PackageManager.GET_PERMISSIONS or
+                matchDisabledFlags or
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                    PackageManager.GET_SIGNING_CERTIFICATES
+                } else {
+                    @Suppress("DEPRECATION")
+                    PackageManager.GET_SIGNATURES
+                }
+            val info = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                pm.getPackageInfo(app.packageName, PackageManager.PackageInfoFlags.of(flags.toLong()))
+            } else {
+                @Suppress("DEPRECATION")
+                pm.getPackageInfo(app.packageName, flags)
+            }
+            val permDetails = extractPermissionDetails(info)
+            val sig = extractSha256Signature(info)
+            app.copy(
+                permissionCount = permDetails.size,
+                grantedPermissionCount = permDetails.count { it.isGranted },
+                sha256Signature = sig,
+                permissions = permDetails
+            )
+        } catch (_: Throwable) {
+            app.copy(sha256Signature = app.sha256Signature.ifBlank { "Tidak tersedia" })
+        }
+    }
+
+    /**
+     * Loads permissions on-demand ONLY for the active PermissionCategory when the user opens
+     * the Permissions tab, avoiding permanent retention of 10,000+ permission objects in RAM.
+     */
+    suspend fun loadPermissionsForCategory(
+        apps: List<ManagedAppInfo>,
+        category: PermissionCategory
+    ): List<AppPermissionMatch> = withContext(Dispatchers.IO) {
+        val flags = PackageManager.GET_PERMISSIONS or
+            PackageManager.MATCH_DISABLED_COMPONENTS or
+            PackageManager.MATCH_DISABLED_UNTIL_USED_COMPONENTS
+        val matches = ArrayList<AppPermissionMatch>(48)
+        for (app in apps) {
+            if (app.permissionCount == 0) continue
+            try {
+                val info = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    pm.getPackageInfo(app.packageName, PackageManager.PackageInfoFlags.of(flags.toLong()))
+                } else {
+                    @Suppress("DEPRECATION")
+                    pm.getPackageInfo(app.packageName, flags)
+                }
+                val requested = info.requestedPermissions ?: continue
+                val reqFlags = info.requestedPermissionsFlags
+                var list: MutableList<AppPermissionDetail>? = null
+                for (idx in requested.indices) {
+                    val perm = requested[idx] ?: continue
+                    if (classifyPermission(perm) != category) continue
+                    val grantedFlag = reqFlags?.getOrNull(idx)?.let {
+                        (it and PackageInfo.REQUESTED_PERMISSION_GRANTED) != 0
+                    } ?: (pm.checkPermission(perm, app.packageName) == PackageManager.PERMISSION_GRANTED)
+                    if (list == null) list = ArrayList(4)
+                    list.add(
+                        AppPermissionDetail(
+                            permissionName = perm,
+                            shortName = perm.substringAfterLast('.'),
+                            category = category,
+                            isGranted = grantedFlag
+                        )
+                    )
+                }
+                if (list != null && list.isNotEmpty()) {
+                    matches.add(AppPermissionMatch(app, list))
+                }
+            } catch (_: Throwable) {
+                // Skip uninstalled/inaccessible package
+            }
+        }
+        matches.sortByDescending { match -> match.matchingPermissions.count { it.isGranted } }
+        matches
+    }
+
+    private fun extractPermissionDetails(info: PackageInfo): List<AppPermissionDetail> {
+        val requested = info.requestedPermissions ?: return emptyList()
+        val requestedFlags = info.requestedPermissionsFlags
+        val pkg = info.packageName
+        return requested.mapIndexedNotNull { idx, perm ->
+            if (perm.isNullOrBlank()) return@mapIndexedNotNull null
+            val grantedFlag = requestedFlags?.getOrNull(idx)?.let {
+                (it and PackageInfo.REQUESTED_PERMISSION_GRANTED) != 0
+            } ?: (pm.checkPermission(perm, pkg) == PackageManager.PERMISSION_GRANTED)
+            AppPermissionDetail(
+                permissionName = perm,
+                shortName = perm.substringAfterLast('.'),
+                category = classifyPermission(perm),
+                isGranted = grantedFlag
+            )
+        }
+    }
+
     private fun toManagedAppInfo(
         info: PackageInfo,
         hasBootReceiver: Boolean,
-        policy: BackgroundPolicyEntity?
+        policy: BackgroundPolicyEntity?,
+        isDisabledByPm: Boolean = false
     ): ManagedAppInfo {
         val appInfo = info.applicationInfo
         val pkg = info.packageName
         val label = appInfo?.loadLabel(pm)?.toString()?.takeIf { it.isNotBlank() } ?: pkg
         val isSystem = appInfo != null && (appInfo.flags and ApplicationInfo.FLAG_SYSTEM) != 0
         val isStopped = appInfo != null && (appInfo.flags and ApplicationInfo.FLAG_STOPPED) != 0
-        val isEnabled = appInfo?.enabled ?: true
+        val enabledSetting = runCatching { pm.getApplicationEnabledSetting(pkg) }
+            .getOrDefault(PackageManager.COMPONENT_ENABLED_STATE_DEFAULT)
+        val isDisabledBySetting = enabledSetting == PackageManager.COMPONENT_ENABLED_STATE_DISABLED ||
+            enabledSetting == PackageManager.COMPONENT_ENABLED_STATE_DISABLED_USER ||
+            enabledSetting == PackageManager.COMPONENT_ENABLED_STATE_DISABLED_UNTIL_USED
+        val isEnabled = !isDisabledByPm && !isDisabledBySetting && (appInfo?.enabled ?: true)
         val sourcePath = appInfo?.sourceDir.orEmpty()
         val apkSize = runCatching { if (sourcePath.isNotBlank()) File(sourcePath).length() else 0L }.getOrDefault(0L)
 
@@ -114,26 +245,34 @@ class AppInspectorRepository(
             }
         }.getOrDefault("Sistem / Sideload")
 
-        val requested = info.requestedPermissions?.toList().orEmpty()
+        // Compute scalar permission flags/counts without allocating AppPermissionDetail lists in RAM
+        val requested = info.requestedPermissions
         val requestedFlags = info.requestedPermissionsFlags
-        val permDetails = requested.mapIndexed { idx, perm ->
-            val grantedFlag = requestedFlags?.getOrNull(idx)?.let {
-                (it and PackageInfo.REQUESTED_PERMISSION_GRANTED) != 0
-            } ?: (pm.checkPermission(perm, pkg) == PackageManager.PERMISSION_GRANTED)
-            AppPermissionDetail(
-                permissionName = perm,
-                shortName = perm.substringAfterLast('.'),
-                category = classifyPermission(perm),
-                isGranted = grantedFlag
-            )
-        }
-
-        val hasBootPerm = requested.any { it.contains("RECEIVE_BOOT_COMPLETED") }
-        val hasBgPerms = hasBootReceiver || hasBootPerm || requested.any {
-            it.contains("FOREGROUND_SERVICE") ||
-                it.contains("WAKE_LOCK") ||
-                it.contains("SCHEDULE_EXACT_ALARM") ||
-                it.contains("REQUEST_IGNORE_BATTERY_OPTIMIZATIONS")
+        val permCount = requested?.size ?: 0
+        var grantedCount = 0
+        var hasBootPerm = false
+        var hasBgPerms = hasBootReceiver
+        if (requested != null) {
+            for (idx in requested.indices) {
+                val perm = requested[idx] ?: continue
+                if (requestedFlags != null && idx < requestedFlags.size &&
+                    (requestedFlags[idx] and PackageInfo.REQUESTED_PERMISSION_GRANTED) != 0
+                ) {
+                    grantedCount++
+                }
+                if (!hasBootPerm && perm.contains("RECEIVE_BOOT_COMPLETED")) {
+                    hasBootPerm = true
+                    hasBgPerms = true
+                } else if (!hasBgPerms && (
+                        perm.contains("FOREGROUND_SERVICE") ||
+                            perm.contains("WAKE_LOCK") ||
+                            perm.contains("SCHEDULE_EXACT_ALARM") ||
+                            perm.contains("REQUEST_IGNORE_BATTERY_OPTIMIZATIONS")
+                        )
+                ) {
+                    hasBgPerms = true
+                }
+            }
         }
 
         return ManagedAppInfo(
@@ -154,8 +293,10 @@ class AppInspectorRepository(
             installSource = installSource,
             firstInstallTime = info.firstInstallTime,
             lastUpdateTime = info.lastUpdateTime,
-            sha256Signature = extractSha256Signature(info),
-            permissions = permDetails,
+            permissionCount = permCount,
+            grantedPermissionCount = grantedCount,
+            sha256Signature = "",
+            permissions = emptyList(),
             backgroundPolicy = policy
         )
     }
@@ -188,42 +329,21 @@ class AppInspectorRepository(
     ): List<ProcessItem> = withContext(Dispatchers.IO) {
         val mode = privilegeExecutor.detectPrivilegeMode()
 
-        // 1. Privileged mode (Shizuku or Root): real Linux ps snapshot (GNOME System Monitor style)
+        // 1. Privileged mode (Shizuku or Root): read real running APKs & RAM via toybox-safe `ps`
+        //    (Note: Android toybox ps does NOT support `PCPU` on many devices — use PID,USER,RSS,STAT,NAME)
         if (mode == PrivilegeMode.SHIZUKU_GRANTED || mode == PrivilegeMode.ROOT) {
-            val (ok, output) = privilegeExecutor.runPrivilegedCommand("ps -A -o PID,USER,RSS,PCPU,STAT,NAME")
-            if (ok && output.isNotBlank()) {
-                val parsed = output.lines().drop(1).mapNotNull { line ->
-                    val cols = line.trim().split(Regex("\\s+"), limit = 6)
-                    if (cols.size < 6) return@mapNotNull null
-                    val pid = cols[0].toIntOrNull() ?: return@mapNotNull null
-                    val user = cols[1]
-                    val rss = cols[2].toLongOrNull() ?: 0L
-                    val cpu = cols[3].toFloatOrNull() ?: 0f
-                    val stat = cols[4]
-                    val name = cols[5]
-                    val pkg = name.substringBefore(':')
-                    val matchedApp = appsByPackage[pkg]
-                    ProcessItem(
-                        pid = pid,
-                        processName = name,
-                        packageName = matchedApp?.packageName ?: pkg,
-                        appLabel = matchedApp?.appLabel ?: name,
-                        user = user,
-                        rssKb = rss,
-                        cpuPercent = cpu,
-                        stateLabel = decodeLinuxState(stat),
-                        isSystem = matchedApp?.isSystemApp ?: (user == "root" || user == "system"),
-                        isLinuxRawProcess = matchedApp == null,
-                        isBackgroundRestricted = restrictedPackages.contains(pkg)
-                    )
-                }
-                if (parsed.isNotEmpty()) {
-                    return@withContext parsed.sortedByDescending { it.rssKb }
-                }
+            val psParsed = loadProcessesViaPrivilegedPs(appsByPackage, restrictedPackages)
+            if (psParsed.isNotEmpty()) {
+                return@withContext psParsed
+            }
+            // Secondary privileged fallback: parse `dumpsys meminfo` Total PSS by process
+            val meminfoParsed = loadProcessesViaDumpsysMeminfo(appsByPackage, restrictedPackages)
+            if (meminfoParsed.isNotEmpty()) {
+                return@withContext meminfoParsed
             }
         }
 
-        // 2. Standard Android mode: combine ActivityManager runningAppProcesses + UsageStats + active non-stopped apps
+        // 2. Standard Android mode: combine ActivityManager runningAppProcesses + UsageStats (when granted)
         val results = linkedMapOf<String, ProcessItem>()
         val am = context.getSystemService(Context.ACTIVITY_SERVICE) as ActivityManager
 
@@ -236,28 +356,33 @@ class AppInspectorRepository(
         runningProcs.forEachIndexed { idx, proc ->
             val pkg = proc.pkgList?.firstOrNull() ?: proc.processName.substringBefore(':')
             val app = appsByPackage[pkg]
-            val pssKb = memInfos?.getOrNull(idx)?.totalPss?.toLong() ?: 0L
+            val pssKb = memInfos?.getOrNull(idx)?.totalPss?.toLong()?.coerceAtLeast(0L) ?: 0L
             val state = when (proc.importance) {
                 ActivityManager.RunningAppProcessInfo.IMPORTANCE_FOREGROUND -> "Foreground"
                 ActivityManager.RunningAppProcessInfo.IMPORTANCE_FOREGROUND_SERVICE -> "FG Service"
-                ActivityManager.RunningAppProcessInfo.IMPORTANCE_VISIBLE -> "Terlihat"
-                ActivityManager.RunningAppProcessInfo.IMPORTANCE_SERVICE -> "Layanan BG"
+                ActivityManager.RunningAppProcessInfo.IMPORTANCE_VISIBLE -> "Visible"
+                ActivityManager.RunningAppProcessInfo.IMPORTANCE_SERVICE -> "BG Service"
                 ActivityManager.RunningAppProcessInfo.IMPORTANCE_CACHED -> "Cached"
                 else -> "Background"
             }
-            results[pkg] = ProcessItem(
-                pid = proc.pid,
-                processName = proc.processName,
-                packageName = pkg,
-                appLabel = app?.appLabel ?: proc.processName,
-                user = "u0_a${(proc.uid % 10000).coerceAtLeast(0)}",
-                rssKb = pssKb,
-                cpuPercent = 0f,
-                stateLabel = state,
-                isSystem = app?.isSystemApp ?: false,
-                isLinuxRawProcess = false,
-                isBackgroundRestricted = restrictedPackages.contains(pkg)
-            )
+            val existing = results[pkg]
+            if (existing != null) {
+                results[pkg] = existing.copy(rssKb = existing.rssKb + pssKb)
+            } else {
+                results[pkg] = ProcessItem(
+                    pid = proc.pid,
+                    processName = proc.processName,
+                    packageName = pkg,
+                    appLabel = app?.appLabel ?: proc.processName,
+                    user = "u0_a${(proc.uid % 10000).coerceAtLeast(0)}",
+                    rssKb = pssKb,
+                    cpuPercent = 0f,
+                    stateLabel = state,
+                    isSystem = app?.isSystemApp ?: false,
+                    isLinuxRawProcess = false,
+                    isBackgroundRestricted = restrictedPackages.contains(pkg)
+                )
+            }
         }
 
         // Enrich with UsageStatsManager recent active apps (if Usage Access granted)
@@ -272,16 +397,16 @@ class AppInspectorRepository(
                     val pkg = stat.packageName
                     if (!results.containsKey(pkg)) {
                         val app = appsByPackage[pkg]
-                        if (app != null) {
+                        if (app != null && !app.isStopped) {
                             results[pkg] = ProcessItem(
-                                pid = app.uid % 32768,
+                                pid = (app.uid % 32768).coerceAtLeast(100),
                                 processName = pkg,
                                 packageName = pkg,
                                 appLabel = app.appLabel,
                                 user = "uid:${app.uid}",
-                                rssKb = (app.apkSizeBytes / 4096L).coerceAtLeast(4096L),
+                                rssKb = 0L,
                                 cpuPercent = 0f,
-                                stateLabel = if (app.isStopped) "Berhenti" else "Aktif Baru Ini",
+                                stateLabel = "Recent",
                                 isSystem = app.isSystemApp,
                                 isLinuxRawProcess = false,
                                 isBackgroundRestricted = restrictedPackages.contains(pkg)
@@ -291,31 +416,192 @@ class AppInspectorRepository(
                 }
         }
 
-        // Also surface non-stopped active packages (real FLAG_STOPPED == 0 state from PackageManager)
-        appsByPackage.values
-            .filter { !it.isStopped && !results.containsKey(it.packageName) }
-            .sortedWith(compareBy<ManagedAppInfo> { it.isSystemApp }.thenByDescending { it.hasBackgroundPermissions })
-            .take(40)
-            .forEach { app ->
-                results[app.packageName] = ProcessItem(
-                    pid = (app.uid % 30000).coerceAtLeast(100),
-                    processName = app.packageName,
-                    packageName = app.packageName,
-                    appLabel = app.appLabel,
-                    user = if (app.isSystemApp) "system" else "user",
-                    rssKb = 0L,
-                    cpuPercent = 0f,
-                    stateLabel = if (app.hasBootAutoStart) "Siap Auto-Start" else "Aktif (Non-Stopped)",
-                    isSystem = app.isSystemApp,
-                    isLinuxRawProcess = false,
-                    isBackgroundRestricted = restrictedPackages.contains(app.packageName)
-                )
-            }
+        // Only surface non-stopped active packages if Standard Mode sees almost nothing (Android 8+ sandbox)
+        if (results.size <= 3) {
+            appsByPackage.values
+                .filter { !it.isStopped && !results.containsKey(it.packageName) }
+                .sortedWith(compareBy<ManagedAppInfo> { it.isSystemApp }.thenByDescending { it.hasBackgroundPermissions })
+                .take(25)
+                .forEach { app ->
+                    results[app.packageName] = ProcessItem(
+                        pid = (app.uid % 30000).coerceAtLeast(100),
+                        processName = app.packageName,
+                        packageName = app.packageName,
+                        appLabel = app.appLabel,
+                        user = if (app.isSystemApp) "system" else "user",
+                        rssKb = 0L,
+                        cpuPercent = 0f,
+                        stateLabel = if (app.hasBootAutoStart) "Auto-Start" else "Active",
+                        isSystem = app.isSystemApp,
+                        isLinuxRawProcess = false,
+                        isBackgroundRestricted = restrictedPackages.contains(app.packageName)
+                    )
+                }
+        }
 
         results.values.sortedWith(
             compareByDescending<ProcessItem> { it.stateLabel == "Foreground" || it.stateLabel == "FG Service" }
                 .thenByDescending { it.rssKb }
                 .thenBy { it.appLabel.lowercase() }
+        )
+    }
+
+    private fun loadProcessesViaPrivilegedPs(
+        appsByPackage: Map<String, ManagedAppInfo>,
+        restrictedPackages: Set<String>
+    ): List<ProcessItem> {
+        val psCmd = "ps -A -o PID,USER,RSS,STAT,NAME 2>/dev/null || ps -A -o PID,USER,RSS,S,ARGS 2>/dev/null || ps -e -o PID,USER,RSS,S,NAME 2>/dev/null"
+        val (ok, output) = privilegeExecutor.runPrivilegedCommand(psCmd)
+        if (!ok || output.isBlank()) return emptyList()
+
+        data class RawProc(
+            val pid: Int,
+            val user: String,
+            val rssKb: Long,
+            val stat: String,
+            val name: String,
+            val pkg: String,
+            val app: ManagedAppInfo?
+        )
+
+        val rawList = output.lineSequence().mapNotNull { line ->
+            val trimmed = line.trim()
+            if (trimmed.isEmpty() || trimmed.startsWith("PID")) return@mapNotNull null
+            val cols = trimmed.split(WHITESPACE_REGEX, limit = 5)
+            if (cols.size < 5) return@mapNotNull null
+            val pid = cols[0].toIntOrNull() ?: return@mapNotNull null
+            val user = cols[1]
+            val rss = cols[2].toLongOrNull() ?: 0L
+            val stat = cols[3]
+            val name = cols[4].substringBefore(' ')
+            if (name.startsWith("[") && rss == 0L) return@mapNotNull null // skip kernel threads
+
+            val pkg = name.substringBefore(':')
+            val matchedApp = appsByPackage[pkg]
+            RawProc(pid, user, rss, stat, name, pkg, matchedApp)
+        }.toList()
+
+        if (rawList.isEmpty()) return emptyList()
+
+        // Aggregate sub-processes belonging to the same Android APK so each running app shows its true total RAM
+        val appGroups = linkedMapOf<String, MutableList<RawProc>>()
+        val linuxProcesses = mutableListOf<ProcessItem>()
+
+        for (raw in rawList) {
+            val isAndroidApp = raw.app != null ||
+                (raw.pkg.contains(".") && !raw.pkg.startsWith("/") && !raw.pkg.startsWith("[") &&
+                    (raw.user.startsWith("u0_a") || raw.user.startsWith("u") || raw.user == "system"))
+            if (isAndroidApp) {
+                val key = raw.app?.packageName ?: raw.pkg
+                appGroups.getOrPut(key) { mutableListOf() }.add(raw)
+            } else if (raw.rssKb > 0L) {
+                // Skip temporary shell commands spawned by Quell itself
+                if (raw.name == "sh" || raw.name == "ps" || raw.name == "su") continue
+                linuxProcesses += ProcessItem(
+                    pid = raw.pid,
+                    processName = raw.name,
+                    packageName = raw.pkg,
+                    appLabel = raw.name,
+                    user = raw.user,
+                    rssKb = raw.rssKb,
+                    cpuPercent = 0f,
+                    stateLabel = decodeLinuxState(raw.stat),
+                    isSystem = true,
+                    isLinuxRawProcess = true,
+                    isBackgroundRestricted = restrictedPackages.contains(raw.pkg)
+                )
+            }
+        }
+
+        val appProcesses = appGroups.map { (pkg, group) ->
+            val primary = group.firstOrNull { it.name == pkg } ?: group.maxBy { it.rssKb }
+            val totalRssKb = group.sumOf { it.rssKb }
+            val anyRunning = group.any { it.stat.startsWith("R") }
+            val app = primary.app
+            val pmAppInfo = if (app == null) runCatching { pm.getApplicationInfo(pkg, 0) }.getOrNull() else null
+            val resolvedLabel = app?.appLabel
+                ?: pmAppInfo?.loadLabel(pm)?.toString()?.takeIf { it.isNotBlank() }
+                ?: pkg.substringAfterLast('.').replaceFirstChar { it.uppercase() }
+            val isSystemApp = app?.isSystemApp
+                ?: pmAppInfo?.let { (it.flags and ApplicationInfo.FLAG_SYSTEM) != 0 }
+                ?: !primary.user.startsWith("u0_a")
+            val procLabel = if (group.size > 1) "$pkg (+${group.size - 1} proc)" else primary.name
+            ProcessItem(
+                pid = primary.pid,
+                processName = procLabel,
+                packageName = pkg,
+                appLabel = resolvedLabel,
+                user = primary.user,
+                rssKb = totalRssKb,
+                cpuPercent = 0f,
+                stateLabel = if (anyRunning) "Running" else "Active",
+                isSystem = isSystemApp,
+                isLinuxRawProcess = false,
+                isBackgroundRestricted = restrictedPackages.contains(pkg)
+            )
+        }
+
+        // Keep top 40 native Linux processes by RSS so Quell's own heap stays lean
+        val topLinux = linuxProcesses.sortedByDescending { it.rssKb }.take(40)
+        return (appProcesses + topLinux).sortedWith(
+            compareBy<ProcessItem> { it.isLinuxRawProcess }
+                .thenByDescending { it.rssKb }
+                .thenBy { it.appLabel.lowercase() }
+        )
+    }
+
+    private fun loadProcessesViaDumpsysMeminfo(
+        appsByPackage: Map<String, ManagedAppInfo>,
+        restrictedPackages: Set<String>
+    ): List<ProcessItem> {
+        val (ok, output) = privilegeExecutor.runPrivilegedCommand("dumpsys meminfo")
+        if (!ok || output.isBlank()) return emptyList()
+
+        val grouped = linkedMapOf<String, ProcessItem>()
+        var inSection = false
+
+        for (line in output.lineSequence()) {
+            if (line.contains("Total PSS by process:")) {
+                inSection = true
+                continue
+            }
+            if (inSection && line.contains("Total PSS by OOM adjustment:")) {
+                break
+            }
+            if (!inSection) continue
+
+            val match = MEMINFO_LINE_REGEX.find(line) ?: continue
+            val pssKb = match.groupValues[1].replace(",", "").toLongOrNull() ?: 0L
+            val procName = match.groupValues[2]
+            val pid = match.groupValues[3].toIntOrNull() ?: continue
+            val detail = match.groupValues.getOrNull(4).orEmpty()
+
+            val pkg = procName.substringBefore(':')
+            val app = appsByPackage[pkg]
+            val key = app?.packageName ?: "$pid:$procName"
+            val existing = grouped[key]
+            if (existing != null) {
+                grouped[key] = existing.copy(rssKb = existing.rssKb + pssKb)
+            } else {
+                grouped[key] = ProcessItem(
+                    pid = pid,
+                    processName = procName,
+                    packageName = app?.packageName ?: pkg,
+                    appLabel = app?.appLabel ?: procName,
+                    user = if (app == null || app.isSystemApp) "system" else "user",
+                    rssKb = pssKb,
+                    cpuPercent = 0f,
+                    stateLabel = if (detail.contains("activities")) "Foreground" else "Active",
+                    isSystem = app?.isSystemApp ?: true,
+                    isLinuxRawProcess = app == null,
+                    isBackgroundRestricted = restrictedPackages.contains(pkg)
+                )
+            }
+        }
+
+        return grouped.values.sortedWith(
+            compareBy<ProcessItem> { it.isLinuxRawProcess }
+                .thenByDescending { it.rssKb }
         )
     }
 
@@ -342,6 +628,9 @@ class AppInspectorRepository(
     }
 
     companion object {
+        private val WHITESPACE_REGEX = Regex("\\s+")
+        private val MEMINFO_LINE_REGEX = Regex("""^\s*([\d,]+)K:\s+(\S+)\s+\(pid\s+(\d+)(?:\s*/\s*([^)]+))?\)""")
+
         fun classifyPermission(permission: String): PermissionCategory {
             val p = permission.uppercase()
             return when {
