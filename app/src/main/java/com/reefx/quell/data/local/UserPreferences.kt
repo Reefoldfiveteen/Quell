@@ -22,7 +22,7 @@ enum class SizeUnit { BINARY_MIB, METRIC_MB }
 data class UserSettings(
     val theme: ThemePreference = ThemePreference.DARK,
     val language: AppLanguage = AppLanguage.SYSTEM,
-    val refreshIntervalMs: Int = 1500,
+    val refreshIntervalMs: Int = 1000,
     val tempUnit: TempUnit = TempUnit.CELSIUS,
     val sizeUnit: SizeUnit = SizeUnit.BINARY_MIB,
     val showSystemAppsByDefault: Boolean = false,
@@ -56,7 +56,7 @@ class UserPreferencesRepository(private val context: Context) {
                 .getOrDefault(ThemePreference.DARK),
             language = runCatching { AppLanguage.valueOf(prefs[Keys.LANGUAGE] ?: AppLanguage.SYSTEM.name) }
                 .getOrDefault(AppLanguage.SYSTEM),
-            refreshIntervalMs = prefs[Keys.REFRESH_MS] ?: 1500,
+            refreshIntervalMs = prefs[Keys.REFRESH_MS] ?: 1000,
             tempUnit = runCatching { TempUnit.valueOf(prefs[Keys.TEMP_UNIT] ?: TempUnit.CELSIUS.name) }
                 .getOrDefault(TempUnit.CELSIUS),
             sizeUnit = runCatching { SizeUnit.valueOf(prefs[Keys.SIZE_UNIT] ?: SizeUnit.BINARY_MIB.name) }

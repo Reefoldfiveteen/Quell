@@ -66,12 +66,20 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
+import androidx.compose.material3.HorizontalDivider
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.repeatOnLifecycle
+import com.reefx.quell.data.local.SizeUnit
 import com.reefx.quell.data.local.UserPreferencesRepository
 import com.reefx.quell.data.local.UserSettings
 import com.reefx.quell.data.system.LockdownController
 import com.reefx.quell.data.system.PrivilegeExecutor
+import com.reefx.quell.data.system.RamUsageSnapshot
 import com.reefx.quell.data.system.ShizukuBridge
+import com.reefx.quell.data.system.SystemTelemetryReader
+import com.reefx.quell.ui.FormatUtils
 import com.reefx.quell.ui.components.AppIconImage
 import com.reefx.quell.ui.components.StatusPill
 import com.reefx.quell.ui.i18n.LocalAppStrings
@@ -104,6 +112,7 @@ class LockdownHomeActivity : ComponentActivity() {
 
     private lateinit var privilegeExecutor: PrivilegeExecutor
     private lateinit var lockdownController: LockdownController
+    private lateinit var telemetryReader: SystemTelemetryReader
     private lateinit var prefsRepo: UserPreferencesRepository
     private val exitPromptTrigger = mutableStateOf(false)
 
@@ -115,6 +124,7 @@ class LockdownHomeActivity : ComponentActivity() {
         ShizukuBridge.initialize(applicationContext)
         privilegeExecutor = PrivilegeExecutor(applicationContext)
         lockdownController = LockdownController(applicationContext, privilegeExecutor)
+        telemetryReader = SystemTelemetryReader(applicationContext)
         prefsRepo = UserPreferencesRepository(applicationContext)
 
         // Fail-safe guard: never trap the user if Lockdown is not active
@@ -145,6 +155,9 @@ class LockdownHomeActivity : ComponentActivity() {
                     LockdownHomeScreen(
                         whitelistedPackages = snapshot.whitelistedPackages,
                         suspendedCount = snapshot.suspendedByLockdown.size,
+                        sizeUnit = settings.sizeUnit,
+                        refreshIntervalMs = settings.refreshIntervalMs,
+                        onReadRamUsage = { telemetryReader.readRamUsageOnly() },
                         showExitDialogExternal = exitPromptTrigger.value,
                         onDismissExternalExitDialog = { exitPromptTrigger.value = false },
                         onResolveTiles = { pkgs -> resolveWhitelistedTiles(pkgs) },
@@ -225,6 +238,9 @@ class LockdownHomeActivity : ComponentActivity() {
 private fun LockdownHomeScreen(
     whitelistedPackages: Set<String>,
     suspendedCount: Int,
+    sizeUnit: SizeUnit,
+    refreshIntervalMs: Int,
+    onReadRamUsage: () -> RamUsageSnapshot,
     showExitDialogExternal: Boolean,
     onDismissExternalExitDialog: () -> Unit,
     onResolveTiles: suspend (Set<String>) -> List<WhitelistedLaunchTile>,
@@ -235,8 +251,10 @@ private fun LockdownHomeScreen(
     val sem = LocalTelemetryColors.current
     val s = LocalAppStrings.current
     val scope = rememberCoroutineScope()
+    val lifecycleOwner = LocalLifecycleOwner.current
 
     var tiles by remember { mutableStateOf<List<WhitelistedLaunchTile>>(emptyList()) }
+    var ramUsage by remember { mutableStateOf(RamUsageSnapshot()) }
     var showExitConfirm by remember { mutableStateOf(false) }
     var isExiting by remember { mutableStateOf(false) }
     var exitCurrent by remember { mutableIntStateOf(0) }
@@ -257,10 +275,14 @@ private fun LockdownHomeScreen(
         tiles = onResolveTiles(whitelistedPackages)
     }
 
-    LaunchedEffect(Unit) {
-        while (true) {
-            nowMillis = System.currentTimeMillis()
-            delay(15_000L)
+    // Realtime per-second RAM & clock ticker ONLY while Lockdown Home is actively visible (RESUMED)
+    LaunchedEffect(lifecycleOwner, refreshIntervalMs) {
+        lifecycleOwner.lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) {
+            while (true) {
+                nowMillis = System.currentTimeMillis()
+                ramUsage = withContext(Dispatchers.IO) { onReadRamUsage() }
+                delay(refreshIntervalMs.coerceIn(500, 5000).toLong())
+            }
         }
     }
 
@@ -361,6 +383,68 @@ private fun LockdownHomeScreen(
                                 Text(
                                     text = "$suspendedCount ${s.lockdownFreezeTargetLabel}",
                                     style = MaterialTheme.typography.labelMedium.copy(fontFamily = MonoFontFamily),
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                        }
+
+                        // Realtime RAM Usage Strip
+                        if (ramUsage.totalBytes > 0L) {
+                            HorizontalDivider(color = sem.cardBorder)
+                            val ramPercent = (ramUsage.usedFraction * 100f).toInt()
+                            val ramAccent = if (ramUsage.lowMemory || ramUsage.usedFraction > 0.85f) {
+                                sem.danger
+                            } else {
+                                sem.ramAccent
+                            }
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .testTag("lockdown_home_ram_usage"),
+                                verticalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                    ) {
+                                        Icon(
+                                            imageVector = QuellIcons.Memory,
+                                            contentDescription = "RAM",
+                                            tint = ramAccent,
+                                            modifier = Modifier.size(16.dp)
+                                        )
+                                        Text(
+                                            text = "RAM $ramPercent%",
+                                            style = MaterialTheme.typography.labelLarge.copy(
+                                                fontFamily = MonoFontFamily,
+                                                fontWeight = FontWeight.Bold
+                                            ),
+                                            color = ramAccent
+                                        )
+                                    }
+                                    Text(
+                                        text = "${FormatUtils.formatBytes(ramUsage.usedBytes, sizeUnit)} / ${FormatUtils.formatBytes(ramUsage.totalBytes, sizeUnit)}",
+                                        style = MaterialTheme.typography.labelMedium.copy(fontFamily = MonoFontFamily),
+                                        color = MaterialTheme.colorScheme.onSurface
+                                    )
+                                }
+                                LinearProgressIndicator(
+                                    progress = { ramUsage.usedFraction },
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .height(6.dp)
+                                        .clip(RoundedCornerShape(4.dp)),
+                                    color = ramAccent,
+                                    trackColor = MaterialTheme.colorScheme.surfaceContainerHigh
+                                )
+                                Text(
+                                    text = "${s.availableLabel}: ${FormatUtils.formatBytes(ramUsage.availableBytes, sizeUnit)}",
+                                    style = MaterialTheme.typography.labelSmall.copy(fontFamily = MonoFontFamily),
                                     color = MaterialTheme.colorScheme.onSurfaceVariant
                                 )
                             }

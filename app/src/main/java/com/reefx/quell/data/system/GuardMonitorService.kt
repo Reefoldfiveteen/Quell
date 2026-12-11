@@ -37,34 +37,27 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 
 /**
- * Ultra-lightweight, event-driven Keep-Alive BG Guard service.
+ * Ultra-lightweight, zero-polling Keep-Alive BG Guard service (0.0% idle CPU).
  *
- * - Zero periodic polling by default (0.0% idle CPU): relies on OS-level Semi-Freeze component
- *   locking + single sweep on ACTION_SCREEN_OFF or 1-tap notification "Sapu BG" action.
- * - Optional low-frequency safety sweep (5m or 15m) ONLY while screen is ON; completely asleep
- *   when screen is OFF.
+ * - No periodic auto-check/auto-kill timers: relies on OS-level Semi-Freeze component locking
+ *   + single sweep on ACTION_SCREEN_OFF or 1-tap notification "Sapu BG" action.
  * - True Keep-Alive: stays alive across Recents swipe and OS process reclaims until explicitly
  *   disabled by the user from the Dashboard or Settings.
  */
 class GuardMonitorService : Service() {
 
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
-    private var periodicJob: Job? = null
     private var screenOffJob: Job? = null
     private lateinit var executor: PrivilegeExecutor
     private lateinit var prefsRepo: UserPreferencesRepository
     private var screenReceiverRegistered = false
     private var sessionBlockedCount = 0
     private var lastGuardedCount = 0
-    private var currentIntervalMin = 0
 
     private val screenStateReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
             when (intent?.action) {
                 Intent.ACTION_SCREEN_OFF -> {
-                    // Cancel any screen-on periodic safety timer so screen-off uses 0.0% CPU
-                    periodicJob?.cancel()
-                    periodicJob = null
                     screenOffJob?.cancel()
                     screenOffJob = serviceScope.launch {
                         // Brief settle window so the last active app transitions cleanly to background
@@ -74,7 +67,6 @@ class GuardMonitorService : Service() {
                 }
                 Intent.ACTION_SCREEN_ON -> {
                     screenOffJob?.cancel()
-                    scheduleOptionalScreenOnTimer()
                 }
             }
         }
@@ -108,8 +100,7 @@ class GuardMonitorService : Service() {
 
         val notification = buildNotification(
             guardedCount = lastGuardedCount,
-            blockedCount = sessionBlockedCount,
-            intervalMin = currentIntervalMin
+            blockedCount = sessionBlockedCount
         )
         try {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
@@ -137,14 +128,13 @@ class GuardMonitorService : Service() {
             }
             ACTION_RELOAD_CONFIG -> {
                 serviceScope.launch {
-                    refreshConfigAndSchedule()
+                    refreshNotificationStatus()
                 }
             }
             else -> {
                 serviceScope.launch {
                     runCatching { executor.whitelistQuellKeepAlive() }
-                    refreshConfigAndSchedule()
-                    runCatching { sweepLeakingApps(screenOffSweep = false) }
+                    refreshNotificationStatus()
                 }
             }
         }
@@ -162,7 +152,6 @@ class GuardMonitorService : Service() {
 
     override fun onDestroy() {
         _isRunning.value = false
-        periodicJob?.cancel()
         screenOffJob?.cancel()
         if (screenReceiverRegistered) {
             runCatching { unregisterReceiver(screenStateReceiver) }
@@ -195,39 +184,10 @@ class GuardMonitorService : Service() {
         }
     }
 
-    private suspend fun refreshConfigAndSchedule() {
-        val settings = prefsRepo.settingsFlow.first()
-        currentIntervalMin = settings.guardWatchdogIntervalMin.coerceAtLeast(0)
+    private suspend fun refreshNotificationStatus() {
         val db = SysPulseDatabase.getInstance(applicationContext)
         lastGuardedCount = db.appDao().getRestrictedPolicies().size
-        updateNotification(lastGuardedCount, sessionBlockedCount, currentIntervalMin)
-        scheduleOptionalScreenOnTimer()
-    }
-
-    /**
-     * Event-Only mode (intervalMin == 0): ZERO periodic timers, 0.0% idle CPU.
-     * Optional safety mode (5m or 15m): sleeps long intervals ONLY while screen is ON.
-     */
-    private fun scheduleOptionalScreenOnTimer() {
-        periodicJob?.cancel()
-        periodicJob = null
-        val intervalMin = currentIntervalMin
-        if (intervalMin <= 0) return
-
-        val powerManager = getSystemService(Context.POWER_SERVICE) as? PowerManager
-        if (powerManager?.isInteractive == false) return
-
-        val intervalMs = intervalMin * 60_000L
-        periodicJob = serviceScope.launch {
-            while (isActive) {
-                delay(intervalMs)
-                if (powerManager?.isInteractive == false) {
-                    // Screen turned off while waiting: stop timer until next SCREEN_ON
-                    break
-                }
-                runCatching { sweepLeakingApps(screenOffSweep = false) }
-            }
-        }
+        updateNotification(lastGuardedCount, sessionBlockedCount)
     }
 
     private suspend fun sweepLeakingApps(
@@ -239,15 +199,14 @@ class GuardMonitorService : Service() {
         val restrictedPolicies = dao.getRestrictedPolicies()
         lastGuardedCount = restrictedPolicies.size
         if (restrictedPolicies.isEmpty()) {
-            updateNotification(guardedCount = 0, blockedCount = sessionBlockedCount, intervalMin = currentIntervalMin)
+            updateNotification(guardedCount = 0, blockedCount = sessionBlockedCount)
             return
         }
 
         val settings = prefsRepo.settingsFlow.first()
-        currentIntervalMin = settings.guardWatchdogIntervalMin.coerceAtLeast(0)
         executor.detectPrivilegeMode()
         if (!executor.hasActivePrivilege()) {
-            updateNotification(lastGuardedCount, sessionBlockedCount, currentIntervalMin)
+            updateNotification(lastGuardedCount, sessionBlockedCount)
             return
         }
 
@@ -258,7 +217,7 @@ class GuardMonitorService : Service() {
         }
 
         if (aliveRestricted.isEmpty()) {
-            updateNotification(lastGuardedCount, sessionBlockedCount, currentIntervalMin)
+            updateNotification(lastGuardedCount, sessionBlockedCount)
             return
         }
 
@@ -266,7 +225,7 @@ class GuardMonitorService : Service() {
         val fgPkg = if (screenOffSweep) null else executor.getForegroundPackage()
         val toStop = aliveRestricted.filter { it != fgPkg }
         if (toStop.isEmpty()) {
-            updateNotification(lastGuardedCount, sessionBlockedCount, currentIntervalMin)
+            updateNotification(lastGuardedCount, sessionBlockedCount)
             return
         }
 
@@ -296,7 +255,7 @@ class GuardMonitorService : Service() {
                     success = true
                 )
             )
-            updateNotification(lastGuardedCount, sessionBlockedCount, currentIntervalMin)
+            updateNotification(lastGuardedCount, sessionBlockedCount)
         }
     }
 
@@ -317,7 +276,7 @@ class GuardMonitorService : Service() {
         }
     }
 
-    private fun buildNotification(guardedCount: Int, blockedCount: Int, intervalMin: Int): Notification {
+    private fun buildNotification(guardedCount: Int, blockedCount: Int): Notification {
         val openIntent = Intent(this, MainActivity::class.java).apply {
             flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
         }
@@ -338,11 +297,10 @@ class GuardMonitorService : Service() {
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
 
-        val modeLabel = if (intervalMin <= 0) "Event-Only (0% CPU)" else "Interval ${intervalMin}m"
         val text = if (guardedCount > 0) {
-            "$modeLabel • $guardedCount app dijaga • $blockedCount dicegah"
+            "0% CPU Idle • $guardedCount app dijaga • $blockedCount disapu"
         } else {
-            "$modeLabel • Keep-Alive aktif (matikan di Dashboard/Setelan)"
+            "0% CPU Idle • Keep-Alive aktif (matikan di Dashboard/Setelan)"
         }
 
         return NotificationCompat.Builder(this, CHANNEL_ID)
@@ -359,10 +317,10 @@ class GuardMonitorService : Service() {
             .build()
     }
 
-    private fun updateNotification(guardedCount: Int, blockedCount: Int, intervalMin: Int) {
+    private fun updateNotification(guardedCount: Int, blockedCount: Int) {
         val nm = getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager ?: return
         runCatching {
-            nm.notify(NOTIFICATION_ID, buildNotification(guardedCount, blockedCount, intervalMin))
+            nm.notify(NOTIFICATION_ID, buildNotification(guardedCount, blockedCount))
         }
     }
 

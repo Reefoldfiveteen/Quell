@@ -164,7 +164,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     val events: SharedFlow<UiEvent> = _events.asSharedFlow()
 
     private var pendingExportApkPath: String? = null
-    private val lastAutoSweepAt = mutableMapOf<String, Long>()
     private val ownPackageName: String = application.packageName
 
     @Volatile
@@ -179,7 +178,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private var permissionsJob: Job? = null
 
     private fun updateTelemetryActiveState() {
-        telemetryActiveFlow.value = isUiForeground && activeTabRoute == "monitor"
+        telemetryActiveFlow.value = isUiForeground
     }
 
     init {
@@ -276,10 +275,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     private fun startTelemetryLoop() {
         viewModelScope.launch {
-            var tick = 0
             while (isActive) {
-                // Truly park this coroutine at 0.0% CPU (zero wakeups) when Quell is paused/stopped
-                // or when the user is on non-Monitor tabs.
+                // Park at 0.0% CPU only while Quell is in the background;
+                // keep CPU & RAM telemetry strictly realtime per second while foregrounded.
                 telemetryActiveFlow.first { it }
 
                 val snapshot = telemetryReader.readSnapshot()
@@ -296,11 +294,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     )
                 }
 
-                // Refresh process snapshot every 3 ticks on Monitor tab
-                if (tick % 3 == 0 && _uiState.value.apps.isNotEmpty()) {
-                    refreshProcessesInternal()
-                }
-                tick++
                 delay(settings.value.refreshIntervalMs.coerceIn(500, 5000).toLong())
             }
         }
@@ -581,49 +574,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private suspend fun refreshProcessesInternal() {
         val currentApps = _uiState.value.apps.associateBy { it.packageName }
         val restricted = policies.value.filter { it.restrictBackground }.map { it.packageName }.toSet()
-        var procs = inspector.loadRunningProcesses(currentApps, restricted)
-
-        // Active Auto-Guard Watchdog: if a BG-Guarded app slipped back into the background,
-        // automatically re-enforce OS restrictions & force-stop it (never killing the foreground app).
-        if (restricted.isNotEmpty() &&
-            settings.value.autoForceStopOnRestrict &&
-            privilegeExecutor.hasActivePrivilege()
-        ) {
-            val now = System.currentTimeMillis()
-            val leakingCandidates = procs
-                .asSequence()
-                .filter { !it.isLinuxRawProcess && restricted.contains(it.packageName) && it.packageName != ownPackageName }
-                .map { it.packageName }
-                .distinct()
-                .filter { pkg -> (now - (lastAutoSweepAt[pkg] ?: 0L)) >= 4_000L }
-                .toList()
-
-            if (leakingCandidates.isNotEmpty()) {
-                val fgPkg = privilegeExecutor.getForegroundPackage()
-                val toStop = leakingCandidates.filter { it != fgPkg }
-                if (toStop.isNotEmpty()) {
-                    toStop.forEach { lastAutoSweepAt[it] = now }
-                    privilegeExecutor.batchEnforceBackgroundGuard(
-                        packages = toStop,
-                        forceStop = true,
-                        strictMode = settings.value.strictGuardMode,
-                        semiFreeze = settings.value.semiFreezeMode
-                    )
-                    toStop.forEach { pkg -> dao.incrementSweepCount(pkg, now) }
-                    dao.insertLog(
-                        ActionLogEntity(
-                            packageName = toStop.first(),
-                            actionType = "AUTO_GUARD_SWEEP",
-                            summary = "Auto-Guard menangkap & menghentikan ${toStop.size} aplikasi yang aktif di latar belakang",
-                            success = true
-                        )
-                    )
-                    val stoppedSet = toStop.toSet()
-                    procs = procs.filterNot { !it.isLinuxRawProcess && stoppedSet.contains(it.packageName) }
-                }
-            }
-        }
-
+        val procs = inspector.loadRunningProcesses(currentApps, restricted)
         _uiState.update { it.copy(processes = procs) }
     }
 
@@ -736,7 +687,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             )
 
             if (restrict && result.success && autoForceStop) {
-                lastAutoSweepAt[app.packageName] = System.currentTimeMillis()
                 _uiState.update { state ->
                     state.copy(
                         processes = state.processes.filterNot { !it.isLinuxRawProcess && it.packageName == app.packageName }
@@ -781,7 +731,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 semiFreeze = settings.value.semiFreezeMode
             )
             pkgs.forEach { pkg ->
-                lastAutoSweepAt[pkg] = now
                 dao.incrementSweepCount(pkg, now)
             }
             dao.insertLog(
@@ -821,7 +770,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             )
             selected.forEach { pkg ->
                 val app = appsMap[pkg] ?: return@forEach
-                lastAutoSweepAt[pkg] = now
                 dao.upsertPolicy(
                     BackgroundPolicyEntity(
                         packageName = pkg,

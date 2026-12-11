@@ -374,7 +374,6 @@ fun SysPulseApp(
                                         }
                                     },
                                     onToggleSemiFreeze = viewModel::setSemiFreezeMode,
-                                    onWatchdogIntervalChange = viewModel::setGuardWatchdogIntervalMin,
                                     onToggleStrictGuard = viewModel::setStrictGuardMode,
                                     onSweepAllRestricted = viewModel::sweepAllRestrictedApps,
                                     onOpenBatchAdbScript = viewModel::openBatchAdbScriptDialog,

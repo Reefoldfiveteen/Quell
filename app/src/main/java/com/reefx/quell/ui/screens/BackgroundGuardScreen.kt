@@ -61,7 +61,6 @@ fun BackgroundGuardScreen(
     onToggleAppRestriction: (ManagedAppInfo, Boolean) -> Unit,
     onToggleGuardService: (Boolean) -> Unit,
     onToggleSemiFreeze: (Boolean) -> Unit,
-    onWatchdogIntervalChange: (Int) -> Unit,
     onToggleStrictGuard: (Boolean) -> Unit,
     onSweepAllRestricted: () -> Unit,
     onOpenBatchAdbScript: () -> Unit,
@@ -232,29 +231,6 @@ fun BackgroundGuardScreen(
                                     onCheckedChange = onToggleGuardService,
                                     modifier = Modifier.testTag("guard_watchdog_switch")
                                 )
-                            }
-
-                            // Zero-CPU Event-Only vs Optional Low-Frequency Watchdog Mode
-                            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                                Text(
-                                    text = s.watchdogCpuModeTitle,
-                                    style = MaterialTheme.typography.labelMedium,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                                )
-                                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                    listOf(
-                                        0 to s.watchdogEventOnlyChip,
-                                        5 to s.watchdogEvery5mChip,
-                                        15 to s.watchdogEvery15mChip
-                                    ).forEach { (mins, label) ->
-                                        FilterChip(
-                                            selected = settings.guardWatchdogIntervalMin == mins,
-                                            onClick = { onWatchdogIntervalChange(mins) },
-                                            label = { Text(label, maxLines = 1) },
-                                            modifier = Modifier.testTag("watchdog_mode_${mins}m_chip")
-                                        )
-                                    }
-                                }
                             }
 
                             HorizontalDivider(color = sem.cardBorder)

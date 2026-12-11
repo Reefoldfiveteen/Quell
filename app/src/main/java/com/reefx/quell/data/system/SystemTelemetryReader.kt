@@ -15,6 +15,16 @@ import android.os.StatFs
 import android.os.SystemClock
 import java.io.File
 
+data class RamUsageSnapshot(
+    val totalBytes: Long = 0L,
+    val usedBytes: Long = 0L,
+    val availableBytes: Long = 0L,
+    val lowMemory: Boolean = false
+) {
+    val usedFraction: Float
+        get() = if (totalBytes > 0L) (usedBytes.toFloat() / totalBytes.toFloat()).coerceIn(0f, 1f) else 0f
+}
+
 /**
  * Allocation-conscious system telemetry reader.
  * Caches system service handles, IntentFilter, static CPU max frequencies, thermal sensor path,
@@ -43,6 +53,24 @@ class SystemTelemetryReader(private val context: Context) {
     private var lastSampleWallTimeMs: Long = 0L
     private var lastRxBytes: Long = TrafficStats.UNSUPPORTED.toLong()
     private var lastTxBytes: Long = TrafficStats.UNSUPPORTED.toLong()
+
+    /**
+     * Ultra-lightweight RAM-only snapshot (<0.5ms, zero shell/CPU/network/disk work)
+     * used for realtime per-second RAM readout on the Lockdown Home Display.
+     */
+    fun readRamUsageOnly(): RamUsageSnapshot {
+        activityManager.getMemoryInfo(reusableMemInfo)
+        val memFileStats = readProcMemInfo()
+        val totalRam = memFileStats.totalRamBytes.takeIf { it > 0L } ?: reusableMemInfo.totalMem
+        val availRam = memFileStats.availableRamBytes.takeIf { it > 0L } ?: reusableMemInfo.availMem
+        val usedRam = (totalRam - availRam).coerceAtLeast(0L)
+        return RamUsageSnapshot(
+            totalBytes = totalRam,
+            usedBytes = usedRam,
+            availableBytes = availRam,
+            lowMemory = reusableMemInfo.lowMemory
+        )
+    }
 
     fun readSnapshot(): SystemTelemetry {
         val nowMs = SystemClock.elapsedRealtime()
