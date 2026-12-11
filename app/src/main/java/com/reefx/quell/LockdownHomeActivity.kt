@@ -36,6 +36,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.LinearProgressIndicator
@@ -158,6 +159,16 @@ class LockdownHomeActivity : ComponentActivity() {
                         sizeUnit = settings.sizeUnit,
                         refreshIntervalMs = settings.refreshIntervalMs,
                         onReadRamUsage = { telemetryReader.readRamUsageOnly() },
+                        onReclaimRam = {
+                            val res = lockdownController.reclaimLockdownRam()
+                            val msg = if (res.freedBytes >= 1024L * 1024L) {
+                                val formatted = FormatUtils.formatBytes(res.freedBytes, settings.sizeUnit)
+                                "${strings.ramCleanedPrefix} $formatted (${res.stoppedCount} app)"
+                            } else {
+                                strings.ramCleanedNoDelta
+                            }
+                            Toast.makeText(this, msg, Toast.LENGTH_SHORT).show()
+                        },
                         showExitDialogExternal = exitPromptTrigger.value,
                         onDismissExternalExitDialog = { exitPromptTrigger.value = false },
                         onResolveTiles = { pkgs -> resolveWhitelistedTiles(pkgs) },
@@ -241,6 +252,7 @@ private fun LockdownHomeScreen(
     sizeUnit: SizeUnit,
     refreshIntervalMs: Int,
     onReadRamUsage: () -> RamUsageSnapshot,
+    onReclaimRam: suspend () -> Unit,
     showExitDialogExternal: Boolean,
     onDismissExternalExitDialog: () -> Unit,
     onResolveTiles: suspend (Set<String>) -> List<WhitelistedLaunchTile>,
@@ -255,6 +267,7 @@ private fun LockdownHomeScreen(
 
     var tiles by remember { mutableStateOf<List<WhitelistedLaunchTile>>(emptyList()) }
     var ramUsage by remember { mutableStateOf(RamUsageSnapshot()) }
+    var isCleaningRam by remember { mutableStateOf(false) }
     var showExitConfirm by remember { mutableStateOf(false) }
     var isExiting by remember { mutableStateOf(false) }
     var exitCurrent by remember { mutableIntStateOf(0) }
@@ -442,11 +455,53 @@ private fun LockdownHomeScreen(
                                     color = ramAccent,
                                     trackColor = MaterialTheme.colorScheme.surfaceContainerHigh
                                 )
-                                Text(
-                                    text = "${s.availableLabel}: ${FormatUtils.formatBytes(ramUsage.availableBytes, sizeUnit)}",
-                                    style = MaterialTheme.typography.labelSmall.copy(fontFamily = MonoFontFamily),
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                                )
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Text(
+                                        text = "${s.availableLabel}: ${FormatUtils.formatBytes(ramUsage.availableBytes, sizeUnit)}",
+                                        style = MaterialTheme.typography.labelSmall.copy(fontFamily = MonoFontFamily),
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                    FilledTonalButton(
+                                        onClick = {
+                                            if (!isCleaningRam) {
+                                                isCleaningRam = true
+                                                scope.launch {
+                                                    onReclaimRam()
+                                                    ramUsage = withContext(Dispatchers.IO) { onReadRamUsage() }
+                                                    isCleaningRam = false
+                                                }
+                                            }
+                                        },
+                                        enabled = !isCleaningRam && !isExiting,
+                                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                                        modifier = Modifier
+                                            .defaultMinSize(minHeight = 48.dp)
+                                            .testTag("lockdown_home_clean_ram_button")
+                                    ) {
+                                        if (isCleaningRam) {
+                                            CircularProgressIndicator(
+                                                modifier = Modifier.size(14.dp),
+                                                strokeWidth = 2.dp
+                                            )
+                                        } else {
+                                            Icon(
+                                                imageVector = QuellIcons.CleaningServices,
+                                                contentDescription = null,
+                                                modifier = Modifier.size(14.dp)
+                                            )
+                                        }
+                                        Spacer(modifier = Modifier.width(6.dp))
+                                        Text(
+                                            text = if (isCleaningRam) s.cleaningRamLabel else s.cleanRamButton,
+                                            style = MaterialTheme.typography.labelMedium,
+                                            maxLines = 1
+                                        )
+                                    }
+                                }
                             }
                         }
                     }

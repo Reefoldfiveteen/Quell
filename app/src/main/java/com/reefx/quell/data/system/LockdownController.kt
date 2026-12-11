@@ -39,6 +39,11 @@ data class LockdownExecutionResult(
     val message: String = ""
 )
 
+data class LockdownRamReclaimResult(
+    val freedBytes: Long,
+    val stoppedCount: Int
+)
+
 /**
  * Core engine for Quell Lockdown Mode (Whitelist Default-Deny):
  * - Protects Quell, Shizuku, Google Auth/Services, SystemUI/Settings, active Launcher,
@@ -341,6 +346,9 @@ class LockdownController(
             onProgress(processed.coerceAtMost(total), total)
         }
 
+        // Deep RAM Reclaim: drop OS cached processes + force-stop running non-Safe-List launchable bloatware
+        reclaimLockdownRamInternal(safeList = safeList, whitelist = whitelist)
+
         // Enable LockdownHomeActivity locally and switch default Home Launcher via Shizuku
         setLockdownHomeComponentEnabled(enabled = true)
         val lockdownHomeComp = "${appContext.packageName}/${LockdownHomeActivity::class.java.name}"
@@ -362,6 +370,96 @@ class LockdownController(
             success = true,
             affectedCount = suspendedAccumulated.size
         )
+    }
+
+    /**
+     * Deep RAM Reclaim tailored for Lockdown Mode:
+     * 1. Runs `am kill-all` to drop cached & empty background processes system-wide.
+     * 2. Discovers currently running launchable (CATEGORY_LAUNCHER) pre-installed/OEM/user apps
+     *    that are NOT in the Whitelist and NOT in the Hardcoded/Dynamic Safe-List (so SystemUI,
+     *    Google Auth/GMS, Launchers, Keyboards, Phone/SMS OTP, Shizuku, and Quell remain 100% untouched)
+     *    and runs `am force-stop --user 0` on them to reclaim resident RAM immediately.
+     * 3. Runs a final `am kill-all` and settles briefly to measure freed RAM bytes.
+     */
+    suspend fun reclaimLockdownRam(): LockdownRamReclaimResult = withContext(Dispatchers.IO) {
+        privilegeExecutor.detectPrivilegeMode()
+        val safeList = resolveSafeListPackages()
+        val whitelist = getWhitelistedPackages()
+        reclaimLockdownRamInternal(safeList = safeList, whitelist = whitelist)
+    }
+
+    private suspend fun reclaimLockdownRamInternal(
+        safeList: Set<String>,
+        whitelist: Set<String>
+    ): LockdownRamReclaimResult {
+        val telemetry = SystemTelemetryReader(appContext)
+        val beforeAvail = telemetry.readRamUsageOnly().availableBytes
+        val protectedPackages = HashSet<String>(safeList.size + whitelist.size + 2).apply {
+            addAll(safeList)
+            addAll(whitelist)
+            add(appContext.packageName)
+        }
+
+        // Only target launchable user-facing apps (safe: excludes low-level system daemons, HALs, telephony, etc.)
+        val launchablePackages = resolveLaunchablePackages()
+            .filter { pkg -> !protectedPackages.contains(pkg) && SAFE_PKG_REGEX.matches(pkg) }
+            .toSet()
+
+        var stoppedCount = 0
+        if (privilegeExecutor.hasActivePrivilege()) {
+            // Pass 1: drop cached & empty background processes across the OS
+            privilegeExecutor.runPrivilegedCommand("am kill-all 2>/dev/null || true")
+
+            // Pass 2: force-stop any running non-whitelisted, non-safe-list launchable apps (including OEM/pre-installed bloatware)
+            val runningNow = privilegeExecutor.getRunningPackageNamesFast()
+            val runningLaunchableToStop = runningNow
+                .filter { pkg -> launchablePackages.contains(pkg) }
+                .distinct()
+
+            runningLaunchableToStop.chunked(12).forEach { chunk ->
+                val cmd = chunk.joinToString(" ; ") { pkg ->
+                    "(am force-stop --user 0 $pkg 2>/dev/null || am force-stop $pkg 2>/dev/null || true)"
+                }
+                privilegeExecutor.runPrivilegedCommand(cmd)
+                stoppedCount += chunk.size
+            }
+
+            // Pass 3: second kill-all + best-effort cache trim to free remaining cached pages
+            privilegeExecutor.runPrivilegedCommand(
+                "(am kill-all 2>/dev/null || true) ; (pm trim-caches 128M >/dev/null 2>&1 || true)"
+            )
+        } else {
+            val am = appContext.getSystemService(Context.ACTIVITY_SERVICE) as? android.app.ActivityManager
+            launchablePackages.forEach { pkg ->
+                runCatching { am?.killBackgroundProcesses(pkg) }
+            }
+            stoppedCount = launchablePackages.size
+        }
+
+        // Brief settle window so Linux kernel returns reclaimed pages to MemAvailable
+        runCatching { Thread.sleep(350L) }
+        val afterAvail = telemetry.readRamUsageOnly().availableBytes
+        val freedBytes = (afterAvail - beforeAvail).coerceAtLeast(0L)
+        return LockdownRamReclaimResult(
+            freedBytes = freedBytes,
+            stoppedCount = stoppedCount
+        )
+    }
+
+    private fun resolveLaunchablePackages(): Set<String> {
+        val pm = appContext.packageManager
+        val intent = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
+        val activities = runCatching {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                pm.queryIntentActivities(intent, PackageManager.ResolveInfoFlags.of(0L))
+            } else {
+                @Suppress("DEPRECATION")
+                pm.queryIntentActivities(intent, 0)
+            }
+        }.getOrDefault(emptyList())
+        return activities
+            .mapNotNull { it.activityInfo?.packageName?.takeIf { pkg -> pkg.isNotBlank() } }
+            .toSet()
     }
 
     /**
