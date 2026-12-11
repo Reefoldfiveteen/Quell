@@ -382,7 +382,10 @@ fun SysPulseApp(
                                     onToggleLockdownMaster = viewModel::onToggleLockdownMaster,
                                     onOpenLockdownSelector = viewModel::openLockdownSheet,
                                     onOpenLockdownDisplay = viewModel::openLockdownHomeDisplay,
-                                    onRequestExitLockdown = viewModel::requestExitLockdown
+                                    onRequestExitLockdown = viewModel::requestExitLockdown,
+                                    onToggleDeepFreeze = viewModel::toggleDeepFreeze,
+                                    onPinShortcut = viewModel::pinUnfreezeShortcut,
+                                    onLaunchApp = { app -> viewModel.launchAppSmart(app.packageName) }
                                 )
 
                                 MainTab.PERMISSIONS -> PermissionsScreen(
@@ -454,13 +457,7 @@ fun SysPulseApp(
                     )
                 },
                 onShowAdbCommand = { viewModel.showAdbCommandForApp(sheetApp) },
-                onLaunchApp = {
-                    if (!viewModel.privilegeExecutor.launchApp(sheetApp.packageName)) {
-                        scope.launch {
-                            snackbarHostState.showSnackbar(strings.noLaunchActivityToast)
-                        }
-                    }
-                },
+                onLaunchApp = { viewModel.launchAppSmart(sheetApp.packageName) },
                 onForceStop = { viewModel.forceStopApp(sheetApp) },
                 onOpenSettings = { viewModel.privilegeExecutor.openAppDetailsSettings(sheetApp.packageName) },
                 onToggleDisable = { viewModel.toggleAppEnabled(sheetApp) },
@@ -472,6 +469,7 @@ fun SysPulseApp(
                 },
                 onShareApk = { viewModel.shareAppApk(sheetApp) },
                 onUninstall = { viewModel.privilegeExecutor.requestUninstall(sheetApp.packageName) },
+                onPinShortcut = { viewModel.pinUnfreezeShortcut(sheetApp) },
                 onTogglePermission = { permName, granted ->
                     viewModel.togglePermission(sheetApp, permName, granted)
                 }

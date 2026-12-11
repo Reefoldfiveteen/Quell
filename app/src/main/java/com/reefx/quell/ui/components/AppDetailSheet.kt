@@ -67,6 +67,7 @@ fun AppDetailSheet(
     onExportApk: () -> Unit,
     onShareApk: () -> Unit,
     onUninstall: () -> Unit,
+    onPinShortcut: () -> Unit,
     onTogglePermission: (String, Boolean) -> Unit
 ) {
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
@@ -226,7 +227,6 @@ fun AppDetailSheet(
             ) {
                 FilledTonalButton(
                     onClick = onLaunchApp,
-                    enabled = app.isEnabled,
                     modifier = Modifier.testTag("detail_launch_button")
                 ) {
                     Icon(QuellIcons.OpenInNew, contentDescription = null, modifier = Modifier.size(16.dp))
@@ -278,6 +278,16 @@ fun AppDetailSheet(
                         Icon(QuellIcons.WbSunny, contentDescription = null, modifier = Modifier.size(16.dp))
                         Spacer(modifier = Modifier.width(6.dp))
                         Text(s.enableAppButton)
+                    }
+                }
+                if (!app.isSystemApp) {
+                    OutlinedButton(
+                        onClick = onPinShortcut,
+                        modifier = Modifier.testTag("detail_pin_shortcut_button")
+                    ) {
+                        Icon(QuellIcons.Apps, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text(s.pinShortcutButton)
                     }
                 }
                 OutlinedButton(

@@ -198,7 +198,8 @@ class GuardMonitorService : Service() {
         val dao = db.appDao()
         val restrictedPolicies = dao.getRestrictedPolicies()
         lastGuardedCount = restrictedPolicies.size
-        if (restrictedPolicies.isEmpty()) {
+        val deepFrozenPkgs = executor.getDeepFrozenPackages()
+        if (restrictedPolicies.isEmpty() && deepFrozenPkgs.isEmpty()) {
             updateNotification(guardedCount = 0, blockedCount = sessionBlockedCount)
             return
         }
@@ -210,51 +211,51 @@ class GuardMonitorService : Service() {
             return
         }
 
+        // Never kill/refreeze the app currently open in the foreground while screen is ON
+        val fgPkg = if (screenOffSweep) null else executor.getForegroundPackage()
+
+        // 1. Re-freeze any Deep-Frozen apps that were temporarily launched by the user
+        val refrozenCount = executor.reFreezeDeepFrozenPackages(skipPackage = fgPkg)
+
+        // 2. Sweep any remaining leaking BG-restricted apps
         val restrictedSet = restrictedPolicies.map { it.packageName }.toSet()
         val runningPackages = executor.getRunningPackageNamesFast()
         val aliveRestricted = restrictedSet.filter { pkg ->
             pkg != applicationContext.packageName && runningPackages.contains(pkg)
         }
-
-        if (aliveRestricted.isEmpty()) {
-            updateNotification(lastGuardedCount, sessionBlockedCount)
-            return
-        }
-
-        // Never kill the app currently open in the foreground while screen is ON
-        val fgPkg = if (screenOffSweep) null else executor.getForegroundPackage()
         val toStop = aliveRestricted.filter { it != fgPkg }
-        if (toStop.isEmpty()) {
-            updateNotification(lastGuardedCount, sessionBlockedCount)
-            return
-        }
+        val swept = if (toStop.isNotEmpty()) {
+            executor.batchEnforceBackgroundGuard(
+                packages = toStop,
+                forceStop = true,
+                strictMode = settings.strictGuardMode,
+                semiFreeze = settings.semiFreezeMode
+            )
+        } else 0
 
-        val swept = executor.batchEnforceBackgroundGuard(
-            packages = toStop,
-            forceStop = true,
-            strictMode = settings.strictGuardMode,
-            semiFreeze = settings.semiFreezeMode
-        )
-        if (swept > 0) {
+        val totalCleaned = swept + refrozenCount
+        if (totalCleaned > 0) {
             val now = System.currentTimeMillis()
-            sessionBlockedCount += swept
+            sessionBlockedCount += totalCleaned
             toStop.forEach { pkg -> dao.incrementSweepCount(pkg, now) }
             dao.insertLog(
                 ActionLogEntity(
-                    packageName = toStop.first(),
+                    packageName = toStop.firstOrNull() ?: deepFrozenPkgs.firstOrNull() ?: "bg_guard",
                     actionType = when {
                         screenOffSweep -> "SCREEN_OFF_GUARD"
                         forceManualSweep -> "NOTIF_SWEEP_GUARD"
                         else -> "WATCHDOG_GUARD"
                     },
                     summary = when {
-                        screenOffSweep -> "Screen-Off Guard menghentikan $swept aplikasi semi-freeze"
-                        forceManualSweep -> "Sapu Notifikasi menghentikan $swept aplikasi terbatas"
-                        else -> "Auto-Guard menghentikan $swept aplikasi di latar belakang"
+                        screenOffSweep -> "Screen-Off Guard membekukan ulang $totalCleaned aplikasi"
+                        forceManualSweep -> "Sapu Notifikasi menghentikan/membekukan $totalCleaned aplikasi"
+                        else -> "Auto-Guard menghentikan $totalCleaned aplikasi di latar belakang"
                     },
                     success = true
                 )
             )
+            updateNotification(lastGuardedCount, sessionBlockedCount)
+        } else {
             updateNotification(lastGuardedCount, sessionBlockedCount)
         }
     }

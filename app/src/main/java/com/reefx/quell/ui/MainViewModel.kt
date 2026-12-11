@@ -121,6 +121,7 @@ data class MainUiState(
     val isGuardServiceRunning: Boolean = false,
     val quellRamBytes: Long = 0L,
     val quellIconCacheKb: Int = 0,
+    val deepFrozenPackages: Set<String> = emptySet(),
     val lockdown: LockdownUiState = LockdownUiState()
 )
 
@@ -339,7 +340,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     apps = loadedApps,
                     appFilter = defaultFilter,
                     isLoadingApps = false,
-                    isGuardServiceRunning = GuardMonitorService.isRunning.value
+                    isGuardServiceRunning = GuardMonitorService.isRunning.value,
+                    deepFrozenPackages = privilegeExecutor.getDeepFrozenPackages()
                 )
             }
             if (activeTabRoute == "monitor" || activeTabRoute == "guard") {
@@ -503,6 +505,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         updateTelemetryActiveState()
         ShizukuBridge.refreshStatus()
         lockdownController.readSnapshot()
+        _uiState.update { it.copy(deepFrozenPackages = privilegeExecutor.getDeepFrozenPackages()) }
         viewModelScope.launch {
             when (activeTabRoute) {
                 "monitor", "guard" -> {
@@ -675,6 +678,20 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 )
             } else {
                 dao.deletePolicy(app.packageName)
+                if (privilegeExecutor.isMarkedDeepFreeze(app.packageName)) {
+                    privilegeExecutor.setDeepFreeze(app.packageName, freeze = false)
+                    _uiState.update { state ->
+                        state.copy(
+                            deepFrozenPackages = privilegeExecutor.getDeepFrozenPackages(),
+                            apps = state.apps.map { item ->
+                                if (item.packageName == app.packageName) item.copy(isEnabled = true) else item
+                            },
+                            inspectedAppDetail = state.inspectedAppDetail?.let { detail ->
+                                if (detail.packageName == app.packageName) detail.copy(isEnabled = true) else detail
+                            }
+                        )
+                    }
+                }
             }
 
             dao.insertLog(
@@ -717,19 +734,24 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             val s = resolveAppStrings(settings.value.language)
             val restricted = policies.value.filter { it.restrictBackground }
-            if (restricted.isEmpty()) {
+            val deepFrozen = privilegeExecutor.getDeepFrozenPackages()
+            if (restricted.isEmpty() && deepFrozen.isEmpty()) {
                 _events.emit(UiEvent.ShowMessage(s.noGuardAppsToast))
                 return@launch
             }
             _uiState.update { it.copy(isSweeping = true) }
             val now = System.currentTimeMillis()
             val pkgs = restricted.map { it.packageName }
-            val count = privilegeExecutor.batchEnforceBackgroundGuard(
-                packages = pkgs,
-                forceStop = true,
-                strictMode = settings.value.strictGuardMode,
-                semiFreeze = settings.value.semiFreezeMode
-            )
+            val guardCount = if (pkgs.isNotEmpty()) {
+                privilegeExecutor.batchEnforceBackgroundGuard(
+                    packages = pkgs,
+                    forceStop = true,
+                    strictMode = settings.value.strictGuardMode,
+                    semiFreeze = settings.value.semiFreezeMode
+                )
+            } else 0
+            val refrozenCount = privilegeExecutor.reFreezeDeepFrozenPackages()
+            val totalCount = (pkgs + deepFrozen).distinct().size.coerceAtLeast(guardCount.coerceAtLeast(refrozenCount))
             pkgs.forEach { pkg ->
                 dao.incrementSweepCount(pkg, now)
             }
@@ -737,18 +759,22 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 ActionLogEntity(
                     packageName = "batch_sweep",
                     actionType = "BG_SWEEP",
-                    summary = "${s.sweepSuccessPrefix} $count ${s.sweepSuccessSuffix}",
+                    summary = "${s.sweepSuccessPrefix} $totalCount ${s.sweepSuccessSuffix}",
                     success = true
                 )
             )
-            val stoppedSet = pkgs.toSet()
+            val stoppedSet = (pkgs + deepFrozen).toSet()
             _uiState.update { state ->
                 state.copy(
                     isSweeping = false,
+                    deepFrozenPackages = privilegeExecutor.getDeepFrozenPackages(),
+                    apps = if (deepFrozen.isEmpty()) state.apps else state.apps.map { item ->
+                        if (deepFrozen.contains(item.packageName)) item.copy(isEnabled = false, isStopped = true) else item
+                    },
                     processes = state.processes.filterNot { !it.isLinuxRawProcess && stoppedSet.contains(it.packageName) }
                 )
             }
-            _events.emit(UiEvent.ShowMessage("${s.sweepSuccessPrefix} $count ${s.sweepSuccessSuffix}"))
+            _events.emit(UiEvent.ShowMessage("${s.sweepSuccessPrefix} $totalCount ${s.sweepSuccessSuffix}"))
             delay(250)
             refreshProcessesInternal()
         }
@@ -1130,11 +1156,27 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     // ---- Process & App Actions ----
     fun killProcess(process: ProcessItem) {
         viewModelScope.launch {
-            val res = privilegeExecutor.killProcessByPid(process.pid, process.packageName)
+            val isDeepFrozenPkg = !process.isLinuxRawProcess && privilegeExecutor.isMarkedDeepFreeze(process.packageName)
+            val isRestrictedPkg = !process.isLinuxRawProcess && policies.value.any {
+                it.packageName == process.packageName && it.restrictBackground
+            }
+            val res = when {
+                isDeepFrozenPkg -> privilegeExecutor.setDeepFreeze(process.packageName, freeze = true)
+                isRestrictedPkg -> privilegeExecutor.applyBackgroundRestriction(
+                    packageName = process.packageName,
+                    restrict = true,
+                    blockBoot = true,
+                    deepSleep = true,
+                    forceStop = true,
+                    strictMode = settings.value.strictGuardMode,
+                    semiFreeze = settings.value.semiFreezeMode
+                )
+                else -> privilegeExecutor.killProcessByPid(process.pid, process.packageName)
+            }
             dao.insertLog(
                 ActionLogEntity(
                     packageName = process.packageName,
-                    actionType = "KILL_PID",
+                    actionType = if (isDeepFrozenPkg) "DEEP_FREEZE_ON" else "KILL_PID",
                     summary = "PID ${process.pid} (${process.appLabel}): ${res.title}",
                     success = res.success
                 )
@@ -1142,6 +1184,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             if (res.success && !res.needsSystemSettingsFallback) {
                 _uiState.update { state ->
                     state.copy(
+                        apps = if (isDeepFrozenPkg) {
+                            state.apps.map { item ->
+                                if (item.packageName == process.packageName) item.copy(isEnabled = false, isStopped = true) else item
+                            }
+                        } else state.apps,
                         processes = state.processes.filterNot {
                             it.pid == process.pid || (!process.isLinuxRawProcess && it.packageName == process.packageName)
                         }
@@ -1197,13 +1244,17 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun toggleAppEnabled(app: ManagedAppInfo) {
+        toggleDeepFreeze(app)
+    }
+
+    fun toggleDeepFreeze(app: ManagedAppInfo) {
         viewModelScope.launch {
-            val willDisable = app.isEnabled
-            val res = privilegeExecutor.setAppDisabled(app.packageName, disable = willDisable)
+            val willFreeze = app.isEnabled
+            val res = privilegeExecutor.setDeepFreeze(app.packageName, freeze = willFreeze)
             dao.insertLog(
                 ActionLogEntity(
                     packageName = app.packageName,
-                    actionType = if (willDisable) "DISABLE_APP" else "ENABLE_APP",
+                    actionType = if (willFreeze) "DEEP_FREEZE_ON" else "DEEP_FREEZE_OFF",
                     summary = "${app.appLabel}: ${res.title}",
                     success = res.success
                 )
@@ -1221,31 +1272,63 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 }
             } else {
                 if (res.success) {
-                    // Immediately flip isEnabled in state so "Bekukan" turns into "Cairkan" right away
                     _uiState.update { state ->
                         state.copy(
+                            deepFrozenPackages = privilegeExecutor.getDeepFrozenPackages(),
                             apps = state.apps.map { item ->
                                 if (item.packageName == app.packageName) {
                                     item.copy(
-                                        isEnabled = !willDisable,
-                                        isStopped = if (willDisable) true else item.isStopped
+                                        isEnabled = !willFreeze,
+                                        isStopped = if (willFreeze) true else item.isStopped
                                     )
                                 } else item
                             },
                             inspectedAppDetail = state.inspectedAppDetail?.let { detail ->
                                 if (detail.packageName == app.packageName) {
                                     detail.copy(
-                                        isEnabled = !willDisable,
-                                        isStopped = if (willDisable) true else detail.isStopped
+                                        isEnabled = !willFreeze,
+                                        isStopped = if (willFreeze) true else detail.isStopped
                                     )
                                 } else detail
-                            }
+                            },
+                            processes = if (willFreeze) {
+                                state.processes.filterNot { !it.isLinuxRawProcess && it.packageName == app.packageName }
+                            } else state.processes
                         )
                     }
                 }
                 _events.emit(UiEvent.ShowMessage(res.message))
                 delay(250)
-                refreshPrivilegeAndApps(showLoadingSpinner = false)
+                refreshProcessesInternal()
+            }
+        }
+    }
+
+    fun pinUnfreezeShortcut(app: ManagedAppInfo) {
+        viewModelScope.launch {
+            val s = resolveAppStrings(settings.value.language)
+            val ok = privilegeExecutor.pinUnfreezeShortcutToHome(app.packageName, app.appLabel)
+            _events.emit(UiEvent.ShowMessage(if (ok) s.pinShortcutSentToast else s.pinShortcutUnsupportedToast))
+        }
+    }
+
+    fun launchAppSmart(packageName: String) {
+        viewModelScope.launch {
+            val s = resolveAppStrings(settings.value.language)
+            val launched = privilegeExecutor.unfreezeAndLaunchApp(packageName)
+            if (launched) {
+                _uiState.update { state ->
+                    state.copy(
+                        apps = state.apps.map { item ->
+                            if (item.packageName == packageName) item.copy(isEnabled = true) else item
+                        },
+                        inspectedAppDetail = state.inspectedAppDetail?.let { detail ->
+                            if (detail.packageName == packageName) detail.copy(isEnabled = true) else detail
+                        }
+                    )
+                }
+            } else {
+                _events.emit(UiEvent.ShowMessage(s.noLaunchActivityToast))
             }
         }
     }

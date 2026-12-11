@@ -13,10 +13,21 @@ import kotlinx.coroutines.withContext
 import java.io.File
 import java.io.FileInputStream
 
+import android.graphics.Bitmap
+import android.graphics.Canvas
+import androidx.core.content.pm.ShortcutInfoCompat
+import androidx.core.content.pm.ShortcutManagerCompat
+import androidx.core.graphics.drawable.IconCompat
+import com.reefx.quell.UnfreezeLaunchActivity
+
 class PrivilegeExecutor(private val context: Context) {
 
     private val semiFreezePrefs by lazy {
         context.applicationContext.getSharedPreferences(PREFS_SEMI_FREEZE, Context.MODE_PRIVATE)
+    }
+
+    private val deepFreezePrefs by lazy {
+        context.applicationContext.getSharedPreferences(PREFS_DEEP_FREEZE, Context.MODE_PRIVATE)
     }
 
     @Volatile
@@ -156,14 +167,15 @@ class PrivilegeExecutor(private val context: Context) {
     }
 
     /**
-     * Discovers background wake-up components (all BroadcastReceivers + background/push/job/sync/alarm
-     * Services) for Semi-Freeze mode. Never touches any Activity so the app's launcher icon remains
-     * completely normal and launchable whenever the user explicitly opens it.
+     * Discovers background wake-up components (all BroadcastReceivers, all Services, and exported/init
+     * ContentProviders) for Semi-Freeze mode. Never touches any Activity so the app's launcher icon
+     * remains completely normal and launchable whenever the user explicitly opens it.
      */
     fun discoverBackgroundWakeupComponents(packageName: String): List<String> {
         val pm = context.packageManager
         val flags = PackageManager.GET_RECEIVERS or
             PackageManager.GET_SERVICES or
+            PackageManager.GET_PROVIDERS or
             PackageManager.MATCH_DISABLED_COMPONENTS
         val pkgInfo = runCatching {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
@@ -182,12 +194,17 @@ class PrivilegeExecutor(private val context: Context) {
             }
         }
         pkgInfo.services?.forEach { service ->
-            val name = service.name ?: return@forEach
+            val name = service.name
+            if (!name.isNullOrBlank() && SAFE_COMPONENT_REGEX.matches(name)) {
+                targets.add(name)
+            }
+        }
+        pkgInfo.providers?.forEach { provider ->
+            val name = provider.name ?: return@forEach
             if (!SAFE_COMPONENT_REGEX.matches(name)) return@forEach
-            val isJobService = service.permission == "android.permission.BIND_JOB_SERVICE"
             val lower = name.lowercase()
-            val isBgWakeupService = isJobService || BG_SERVICE_KEYWORDS.any { lower.contains(it) }
-            if (isBgWakeupService) {
+            val isWakeupProvider = provider.exported || BG_PROVIDER_KEYWORDS.any { lower.contains(it) }
+            if (isWakeupProvider) {
                 targets.add(name)
             }
         }
@@ -210,14 +227,28 @@ class PrivilegeExecutor(private val context: Context) {
         return semiFreezePrefs.getStringSet(packageName, null)?.toSet() ?: emptySet()
     }
 
+    /**
+     * Disables background Receivers/Services/Providers using single-quoted component names so
+     * inner classes containing `$` (e.g., WorkManager ConstraintProxy$...) are never mangled by sh.
+     * Probes the first component to detect whether Android 11+ shell UID 2000 blocks component-level
+     * `pm disable` (SecurityException); returns -1 when shell component disabling is blocked by OS.
+     */
     private fun applySemiFreezeComponentLock(packageName: String): Int {
         val components = discoverBackgroundWakeupComponents(packageName)
         if (components.isEmpty()) return 0
-        // Chunk by 18 components per shell call to stay fast and avoid command-line limits
-        components.chunked(18).forEach { chunk ->
+
+        // Probe first component so we don't waste shell calls if Android blocks shell UID 2000 component disable
+        val firstFull = "$packageName/${components.first()}"
+        val (probeOk, probeOut) = runPrivilegedCommand("pm disable --user 0 '$firstFull' 2>&1")
+        if (!probeOk && probeOut.contains("SecurityException", ignoreCase = true)) {
+            return -1
+        }
+
+        val remaining = components.drop(1)
+        remaining.chunked(18).forEach { chunk ->
             val cmd = chunk.joinToString(" ; ") { comp ->
                 val full = "$packageName/$comp"
-                "(pm disable-user --user 0 $full >/dev/null 2>&1 || pm disable $full >/dev/null 2>&1 || true)"
+                "(pm disable --user 0 '$full' >/dev/null 2>&1 || pm disable '$full' >/dev/null 2>&1 || true)"
             }
             runPrivilegedCommand(cmd)
         }
@@ -232,7 +263,7 @@ class PrivilegeExecutor(private val context: Context) {
             targets.chunked(18).forEach { chunk ->
                 val cmd = chunk.joinToString(" ; ") { comp ->
                     val full = "$packageName/$comp"
-                    "(pm default-state --user 0 $full >/dev/null 2>&1 || pm enable --user 0 $full >/dev/null 2>&1 || pm enable $full >/dev/null 2>&1 || true)"
+                    "(pm default-state --user 0 '$full' >/dev/null 2>&1 || pm enable --user 0 '$full' >/dev/null 2>&1 || pm enable '$full' >/dev/null 2>&1 || true)"
                 }
                 runPrivilegedCommand(cmd)
             }
@@ -248,6 +279,167 @@ class PrivilegeExecutor(private val context: Context) {
                 restoreSemiFreezeComponentLock(pkg)
             }
         }
+    }
+
+    // ---- True Deep Freeze (pm disable-user) + Home Screen Launch Shortcut ----
+
+    fun getDeepFrozenPackages(): Set<String> {
+        return deepFreezePrefs.getStringSet(KEY_DEEP_FREEZE_SET, null)?.toSet() ?: emptySet()
+    }
+
+    fun isMarkedDeepFreeze(packageName: String): Boolean {
+        return getDeepFrozenPackages().contains(packageName)
+    }
+
+    fun setMarkedDeepFreeze(packageName: String, enabled: Boolean) {
+        val next = getDeepFrozenPackages().toMutableSet()
+        if (enabled) next.add(packageName) else next.remove(packageName)
+        deepFreezePrefs.edit().putStringSet(KEY_DEEP_FREEZE_SET, HashSet(next)).commit()
+    }
+
+    /**
+     * Deep-freezes an app at OS package level (`am force-stop` + `pm disable-user --user 0`)
+     * so NO background service, FCM push, alarm, job, or other app can ever wake it up (0% RAM/CPU).
+     * Works 100% on both Shizuku (UID 2000) and Root.
+     */
+    suspend fun setDeepFreeze(packageName: String, freeze: Boolean): ExecutionResult = withContext(Dispatchers.IO) {
+        detectPrivilegeMode()
+        if (freeze && packageName == context.packageName) {
+            return@withContext ExecutionResult(
+                success = false,
+                title = "Dilindungi",
+                message = "Quell tidak dapat membekukan dirinya sendiri.",
+                targetPackage = packageName
+            )
+        }
+        val adbCmd = if (freeze) {
+            "am force-stop --user 0 $packageName && pm disable-user --user 0 $packageName"
+        } else {
+            "pm enable --user 0 $packageName"
+        }
+        if (!hasActivePrivilege()) {
+            return@withContext ExecutionResult(
+                success = false,
+                title = "Perlu Shizuku atau Root",
+                message = "Mode Beku Total (Deep Freeze) memerlukan Shizuku atau Root.",
+                adbCommand = adbCmd,
+                needsSystemSettingsFallback = true,
+                targetPackage = packageName
+            )
+        }
+        val engine = activeEngineLabel()
+        val execCmd = if (freeze) {
+            "(am force-stop --user 0 $packageName 2>/dev/null || am force-stop $packageName 2>/dev/null || true) ; " +
+                "(pm disable-user --user 0 $packageName || pm disable-user $packageName)"
+        } else {
+            "(pm enable --user 0 $packageName || pm enable $packageName)"
+        }
+        val (ok, out) = runPrivilegedCommand(execCmd)
+        if (ok) {
+            setMarkedDeepFreeze(packageName, freeze)
+        }
+        ExecutionResult(
+            success = ok,
+            title = if (ok) {
+                if (freeze) "Beku Total Aktif ($engine)" else "Beku Total Dimatikan ($engine)"
+            } else "Gagal ($engine)",
+            message = if (ok) {
+                if (freeze) {
+                    "$packageName dibekukan total (0% BG/RAM). Buka lewat tombol Buka atau Ikon Pintasan Beranda."
+                } else {
+                    "$packageName dicairkan kembali ke status normal."
+                }
+            } else {
+                out.ifBlank { "Gagal mengubah status Beku Total untuk $packageName." }
+            },
+            adbCommand = adbCmd,
+            targetPackage = packageName
+        )
+    }
+
+    /**
+     * Instantly re-enables a Deep-Frozen package via Shizuku/Root and launches its main activity.
+     * Keeps it registered in `deepFreezePrefs` so it auto-refreezes on Screen Off or next BG Sweep.
+     */
+    suspend fun unfreezeAndLaunchApp(packageName: String): Boolean = withContext(Dispatchers.IO) {
+        detectPrivilegeMode()
+        val isDisabled = runCatching {
+            val ai = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                context.packageManager.getApplicationInfo(
+                    packageName,
+                    PackageManager.ApplicationInfoFlags.of(PackageManager.MATCH_DISABLED_COMPONENTS.toLong())
+                )
+            } else {
+                @Suppress("DEPRECATION")
+                context.packageManager.getApplicationInfo(packageName, PackageManager.MATCH_DISABLED_COMPONENTS)
+            }
+            !ai.enabled
+        }.getOrDefault(true)
+
+        if (isDisabled && hasActivePrivilege()) {
+            runPrivilegedCommand("(pm enable --user 0 $packageName >/dev/null 2>&1 || pm enable $packageName >/dev/null 2>&1 || true)")
+            // Brief settle for PackageManager to register launcher activity
+            runCatching { Thread.sleep(160L) }
+        }
+        launchApp(packageName)
+    }
+
+    /**
+     * Re-freezes any Deep-Frozen packages that were temporarily unfrozen by the user when launched,
+     * skipping the currently open foreground app while screen is ON.
+     */
+    suspend fun reFreezeDeepFrozenPackages(skipPackage: String? = null): Int = withContext(Dispatchers.IO) {
+        detectPrivilegeMode()
+        if (!hasActivePrivilege()) return@withContext 0
+        val targets = getDeepFrozenPackages()
+            .filter { it.isNotBlank() && it != context.packageName && it != skipPackage }
+            .distinct()
+        if (targets.isEmpty()) return@withContext 0
+        targets.chunked(12).forEach { chunk ->
+            val cmd = chunk.joinToString(" ; ") { pkg ->
+                "(am force-stop --user 0 $pkg 2>/dev/null || am force-stop $pkg 2>/dev/null || true) ; " +
+                    "(pm disable-user --user 0 $pkg >/dev/null 2>&1 || pm disable-user $pkg >/dev/null 2>&1 || true)"
+            }
+            runPrivilegedCommand(cmd)
+        }
+        targets.size
+    }
+
+    /**
+     * Pins a Home Screen launcher shortcut icon (matching the app's exact icon & label) that opens
+     * via `UnfreezeLaunchActivity`: tapping it instantly unfreezes and launches the app!
+     */
+    fun pinUnfreezeShortcutToHome(packageName: String, appLabel: String): Boolean {
+        if (!ShortcutManagerCompat.isRequestPinShortcutSupported(context)) return false
+        return runCatching {
+            val pm = context.packageManager
+            val drawable = runCatching { pm.getApplicationIcon(packageName) }.getOrNull()
+            val iconCompat = if (drawable != null) {
+                val sizePx = 128
+                val bmp = Bitmap.createBitmap(sizePx, sizePx, Bitmap.Config.ARGB_8888)
+                val canvas = Canvas(bmp)
+                drawable.setBounds(0, 0, sizePx, sizePx)
+                drawable.draw(canvas)
+                IconCompat.createWithBitmap(bmp)
+            } else {
+                IconCompat.createWithResource(context, com.reefx.quell.R.drawable.ic_quell_logo)
+            }
+
+            val launchIntent = Intent(context, UnfreezeLaunchActivity::class.java).apply {
+                action = UnfreezeLaunchActivity.ACTION_UNFREEZE_LAUNCH
+                putExtra(UnfreezeLaunchActivity.EXTRA_TARGET_PACKAGE, packageName)
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP)
+            }
+
+            val shortcutInfo = ShortcutInfoCompat.Builder(context, "quell_launch_$packageName")
+                .setShortLabel(appLabel.ifBlank { packageName })
+                .setLongLabel(appLabel.ifBlank { packageName })
+                .setIcon(iconCompat)
+                .setIntent(launchIntent)
+                .build()
+
+            ShortcutManagerCompat.requestPinShortcut(context, shortcutInfo, null)
+        }.getOrDefault(false)
     }
 
     /**
@@ -333,26 +525,27 @@ class PrivilegeExecutor(private val context: Context) {
     ): String {
         val uid = getPackageUidOrNull(packageName)
         val parts = mutableListOf(
-            "(cmd appops set --user 0 $packageName RUN_IN_BACKGROUND ignore 2>/dev/null || cmd appops set $packageName RUN_IN_BACKGROUND ignore 2>/dev/null || true)",
-            "(cmd appops set --user 0 $packageName RUN_ANY_IN_BACKGROUND ignore 2>/dev/null || cmd appops set $packageName RUN_ANY_IN_BACKGROUND ignore 2>/dev/null || true)",
+            "(cmd appops set --user 0 $packageName RUN_IN_BACKGROUND deny 2>/dev/null || cmd appops set --user 0 $packageName RUN_IN_BACKGROUND ignore 2>/dev/null || true)",
+            "(cmd appops set --user 0 $packageName RUN_ANY_IN_BACKGROUND deny 2>/dev/null || cmd appops set --user 0 $packageName RUN_ANY_IN_BACKGROUND ignore 2>/dev/null || true)",
             "(cmd appops set --user 0 $packageName WAKE_LOCK ignore 2>/dev/null || true)",
-            "(cmd appops set --user 0 $packageName SCHEDULE_EXACT_ALARM ignore 2>/dev/null || true)",
-            "(cmd appops set --user 0 $packageName USE_EXACT_ALARM ignore 2>/dev/null || true)",
+            "(cmd appops set --user 0 $packageName SCHEDULE_EXACT_ALARM deny 2>/dev/null || cmd appops set --user 0 $packageName SCHEDULE_EXACT_ALARM ignore 2>/dev/null || true)",
+            "(cmd appops set --user 0 $packageName USE_EXACT_ALARM deny 2>/dev/null || cmd appops set --user 0 $packageName USE_EXACT_ALARM ignore 2>/dev/null || true)",
             "(cmd jobscheduler cancel --user 0 $packageName >/dev/null 2>&1 || cmd jobscheduler cancel $packageName >/dev/null 2>&1 || true)",
-            "(dumpsys deviceidle whitelist -$packageName >/dev/null 2>&1 || true)"
+            "(dumpsys deviceidle whitelist -$packageName >/dev/null 2>&1 || true)",
+            "(cmd deviceidle tempwhitelist -r $packageName >/dev/null 2>&1 || true)"
         )
         if (uid != null && uid > 10_000) {
             parts += "(cmd netpolicy add restrict-background-blacklist $uid >/dev/null 2>&1 || true)"
         }
         if (strictMode) {
-            parts += "(cmd appops set --user 0 $packageName START_FOREGROUND ignore 2>/dev/null || cmd appops set $packageName START_FOREGROUND ignore 2>/dev/null || true)"
+            parts += "(cmd appops set --user 0 $packageName START_FOREGROUND deny 2>/dev/null || cmd appops set --user 0 $packageName START_FOREGROUND ignore 2>/dev/null || true)"
         }
         if (blockBoot) {
-            parts += "(cmd appops set --user 0 $packageName BOOT_COMPLETED ignore 2>/dev/null || true)"
-            parts += "(cmd appops set --user 0 $packageName AUTO_START ignore 2>/dev/null || true)"
+            parts += "(cmd appops set --user 0 $packageName BOOT_COMPLETED deny 2>/dev/null || cmd appops set --user 0 $packageName BOOT_COMPLETED ignore 2>/dev/null || true)"
+            parts += "(cmd appops set --user 0 $packageName AUTO_START deny 2>/dev/null || cmd appops set --user 0 $packageName AUTO_START ignore 2>/dev/null || true)"
         }
         if (deepSleep) {
-            parts += "(am set-standby-bucket --user 0 $packageName restricted 2>/dev/null || am set-standby-bucket $packageName rare 2>/dev/null || true)"
+            parts += "(am set-standby-bucket --user 0 $packageName never 2>/dev/null || am set-standby-bucket --user 0 $packageName restricted 2>/dev/null || am set-standby-bucket $packageName rare 2>/dev/null || true)"
             parts += "(am set-inactive --user 0 $packageName true 2>/dev/null || true)"
             parts += "(am make-uid-idle --user 0 $packageName 2>/dev/null || true)"
         }
@@ -449,13 +642,17 @@ class PrivilegeExecutor(private val context: Context) {
                 val execShell = buildExecutableDisableShell(packageName, blockBoot, deepSleep, forceStop, strictMode)
                 val (ok, output) = runPrivilegedCommand(execShell)
                 if (ok) {
-                    val semiFreezeSuffix = if (semiFreeze && lockedCount > 0) {
-                        " + Semi-Freeze ($lockedCount komponen latar belakang dikunci, ikon tetap normal)"
-                    } else ""
+                    val semiFreezeSuffix = when {
+                        semiFreeze && lockedCount > 0 ->
+                            " + Semi-Freeze ($lockedCount komponen latar belakang dikunci, ikon tetap normal)"
+                        semiFreeze && lockedCount == -1 ->
+                            " (Android membatasi kunci komponen pada Shizuku non-root — gunakan tombol Beku Total + Ikon Beranda agar 100% mati)"
+                        else -> ""
+                    }
                     return@withContext ExecutionResult(
                         success = true,
-                        title = if (semiFreeze) "Semi-Freeze BG Aktif ($engine)" else "BG Guard Aktif ($engine)",
-                        message = "AppOps, NetPolicy, Standby Restricted & Force-Stop$semiFreezeSuffix diterapkan untuk $packageName via $engine.",
+                        title = if (semiFreeze && lockedCount > 0) "Semi-Freeze BG Aktif ($engine)" else "BG Guard Aktif ($engine)",
+                        message = "AppOps Deny, Standby Never, NetPolicy & Force-Stop$semiFreezeSuffix diterapkan untuk $packageName via $engine.",
                         adbCommand = displayCommands,
                         targetPackage = packageName
                     )
@@ -942,13 +1139,13 @@ class PrivilegeExecutor(private val context: Context) {
 
     companion object {
         private const val PREFS_SEMI_FREEZE = "quell_semifreeze_components"
+        private const val PREFS_DEEP_FREEZE = "quell_deep_freeze_pkgs"
+        private const val KEY_DEEP_FREEZE_SET = "deep_freeze_packages"
         private val SAFE_COMPONENT_REGEX = Regex("""^[A-Za-z0-9_.$]+$""")
-        private val BG_SERVICE_KEYWORDS = listOf(
-            "job", "fcm", "gcm", "firebase", "push", "mipush", "hms",
-            "work", "sync", "alarm", "analytics", "telemetry", "tracker",
-            "crash", "daemon", "keepalive", "heartbeat", "scheduler",
-            "background", "account", "authenticator", "messaging", "notif",
-            "geofence", "location", "beacon", "adservice", "measurement"
+        private val BG_PROVIDER_KEYWORDS = listOf(
+            "firebase", "gms", "push", "mipush", "hms", "work", "startup",
+            "sync", "account", "facebook", "meta", "bytedance", "analytics",
+            "crash", "measurement", "ads", "install", "init", "lifecycle", "process"
         )
     }
 }

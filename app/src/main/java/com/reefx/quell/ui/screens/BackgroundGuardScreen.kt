@@ -11,6 +11,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -22,6 +23,7 @@ import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -69,7 +71,10 @@ fun BackgroundGuardScreen(
     onToggleLockdownMaster: (Boolean) -> Unit,
     onOpenLockdownSelector: () -> Unit,
     onOpenLockdownDisplay: () -> Unit,
-    onRequestExitLockdown: () -> Unit
+    onRequestExitLockdown: () -> Unit,
+    onToggleDeepFreeze: (ManagedAppInfo) -> Unit,
+    onPinShortcut: (ManagedAppInfo) -> Unit,
+    onLaunchApp: (ManagedAppInfo) -> Unit
 ) {
     val sem = LocalTelemetryColors.current
     val s = LocalAppStrings.current
@@ -83,18 +88,20 @@ fun BackgroundGuardScreen(
         state.processes.asSequence().filter { !it.isLinuxRawProcess }.map { it.packageName }.toSet()
     }
 
-    val visibleApps = remember(state.apps, state.guardQuery, state.guardShowOnlyAutoStart) {
+    val visibleApps = remember(state.apps, state.guardQuery, state.guardShowOnlyAutoStart, state.deepFrozenPackages) {
         val q = state.guardQuery.trim().lowercase()
         state.apps
             .filter { app ->
-                val autoStartPass = !state.guardShowOnlyAutoStart || app.hasBootAutoStart || app.isBackgroundRestricted
+                val isDeepFrozen = !app.isEnabled || state.deepFrozenPackages.contains(app.packageName)
+                val autoStartPass = !state.guardShowOnlyAutoStart || app.hasBootAutoStart || app.isBackgroundRestricted || isDeepFrozen
                 val queryPass = q.isEmpty() ||
                     app.appLabel.lowercase().contains(q) ||
                     app.packageName.lowercase().contains(q)
                 autoStartPass && queryPass
             }
             .sortedWith(
-                compareByDescending<ManagedAppInfo> { it.isBackgroundRestricted }
+                compareByDescending<ManagedAppInfo> { !it.isEnabled || state.deepFrozenPackages.contains(it.packageName) }
+                    .thenByDescending { it.isBackgroundRestricted }
                     .thenByDescending { it.hasBootAutoStart }
                     .thenBy { it.isSystemApp }
                     .thenBy { it.appLabel.lowercase() }
@@ -354,13 +361,18 @@ fun BackgroundGuardScreen(
         }
 
         items(items = visibleApps, key = { it.packageName }) { app ->
+            val isDeepFrozen = !app.isEnabled || state.deepFrozenPackages.contains(app.packageName)
             BackgroundGuardAppCard(
                 app = app,
                 isRunningNow = runningPackages.contains(app.packageName),
                 semiFreezeActive = settings.semiFreezeMode && app.isBackgroundRestricted,
+                isDeepFrozen = isDeepFrozen,
                 onToggleRestrict = { checked -> onToggleAppRestriction(app, checked) },
                 onShowAdb = { onShowAppAdbCommand(app) },
-                onInspect = { onInspectApp(app) }
+                onInspect = { onInspectApp(app) },
+                onToggleDeepFreeze = { onToggleDeepFreeze(app) },
+                onPinShortcut = { onPinShortcut(app) },
+                onLaunchApp = { onLaunchApp(app) }
             )
         }
     }
@@ -405,91 +417,169 @@ private fun BackgroundGuardAppCard(
     app: ManagedAppInfo,
     isRunningNow: Boolean,
     semiFreezeActive: Boolean,
+    isDeepFrozen: Boolean,
     onToggleRestrict: (Boolean) -> Unit,
     onShowAdb: () -> Unit,
-    onInspect: () -> Unit
+    onInspect: () -> Unit,
+    onToggleDeepFreeze: () -> Unit,
+    onPinShortcut: () -> Unit,
+    onLaunchApp: () -> Unit
 ) {
     val sem = LocalTelemetryColors.current
     val s = LocalAppStrings.current
+    val isHighlighted = app.isBackgroundRestricted || isDeepFrozen
     Surface(
         shape = RoundedCornerShape(16.dp),
-        color = if (app.isBackgroundRestricted) {
-            sem.dangerContainer.copy(alpha = 0.35f)
-        } else {
-            MaterialTheme.colorScheme.surface
+        color = when {
+            !app.isEnabled -> MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.25f)
+            app.isBackgroundRestricted -> sem.dangerContainer.copy(alpha = 0.35f)
+            else -> MaterialTheme.colorScheme.surface
         },
         border = BorderStroke(
             1.dp,
-            if (app.isBackgroundRestricted) sem.danger.copy(alpha = 0.45f) else sem.cardBorder
+            when {
+                !app.isEnabled -> MaterialTheme.colorScheme.primary.copy(alpha = 0.55f)
+                app.isBackgroundRestricted -> sem.danger.copy(alpha = 0.45f)
+                else -> sem.cardBorder
+            }
         ),
         modifier = Modifier
             .fillMaxWidth()
             .clickable(onClick = onInspect)
             .testTag("guard_card_${app.packageName}")
     ) {
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 12.dp, vertical = 10.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(10.dp)
-        ) {
-            AppIconImage(
-                packageName = app.packageName,
-                contentDescription = app.appLabel,
-                size = 42.dp
-            )
-            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
-                Text(
-                    text = app.appLabel,
-                    style = MaterialTheme.typography.titleSmall,
-                    maxLines = 1,
-                    modifier = Modifier.basicMarquee()
+        Column(modifier = Modifier.fillMaxWidth()) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 12.dp, vertical = 10.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                AppIconImage(
+                    packageName = app.packageName,
+                    contentDescription = app.appLabel,
+                    size = 42.dp
                 )
-                Text(
-                    text = app.packageName,
-                    style = MaterialTheme.typography.labelSmall.copy(fontFamily = MonoFontFamily),
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
-                )
-                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    if (app.isBackgroundRestricted) {
-                        StatusPill(
-                            text = if (isRunningNow) s.bgRunningNowPill else s.bgStoppedPill,
-                            accent = if (isRunningNow) sem.warning else sem.success
-                        )
-                        if (semiFreezeActive) {
-                            StatusPill(text = s.semiFreezePill, accent = MaterialTheme.colorScheme.primary)
+                Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                    Text(
+                        text = app.appLabel,
+                        style = MaterialTheme.typography.titleSmall,
+                        maxLines = 1,
+                        modifier = Modifier.basicMarquee()
+                    )
+                    Text(
+                        text = app.packageName,
+                        style = MaterialTheme.typography.labelSmall.copy(fontFamily = MonoFontFamily),
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        if (!app.isEnabled) {
+                            StatusPill(text = s.deepFreezeActivePill, accent = MaterialTheme.colorScheme.primary)
+                        } else if (app.isBackgroundRestricted) {
+                            StatusPill(
+                                text = if (isRunningNow) s.bgRunningNowPill else s.bgStoppedPill,
+                                accent = if (isRunningNow) sem.warning else sem.success
+                            )
+                            if (semiFreezeActive) {
+                                StatusPill(text = s.semiFreezePill, accent = MaterialTheme.colorScheme.primary)
+                            }
+                        } else if (isRunningNow) {
+                            StatusPill(text = s.bgRunningNowPill, accent = sem.warning)
                         }
-                    } else if (isRunningNow) {
-                        StatusPill(text = s.bgRunningNowPill, accent = sem.warning)
+                        if (app.hasBootAutoStart) {
+                            StatusPill(text = "BOOT", accent = sem.warning)
+                        }
+                        val sweeps = app.backgroundPolicy?.sweepCount ?: 0
+                        if (sweeps > 0) {
+                            StatusPill(text = "${s.sweptTimesPrefix} ${sweeps}x", accent = MaterialTheme.colorScheme.primary)
+                        }
                     }
-                    if (app.hasBootAutoStart) {
-                        StatusPill(text = "BOOT", accent = sem.warning)
+                }
+                IconButton(
+                    onClick = onShowAdb,
+                    modifier = Modifier.testTag("guard_adb_${app.packageName}")
+                ) {
+                    Icon(
+                        imageVector = QuellIcons.Terminal,
+                        contentDescription = "${s.adbCommandButton}: ${app.appLabel}",
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.size(20.dp)
+                    )
+                }
+                Switch(
+                    checked = app.isBackgroundRestricted,
+                    onCheckedChange = onToggleRestrict,
+                    modifier = Modifier.testTag("guard_switch_${app.packageName}")
+                )
+            }
+
+            if (isHighlighted && !app.isSystemApp) {
+                HorizontalDivider(
+                    color = sem.cardBorder.copy(alpha = 0.65f),
+                    modifier = Modifier.padding(horizontal = 12.dp)
+                )
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 12.dp, vertical = 8.dp),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    if (app.isEnabled) {
+                        FilledTonalButton(
+                            onClick = onToggleDeepFreeze,
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+                            modifier = Modifier
+                                .weight(1f)
+                                .heightIn(min = 48.dp)
+                                .testTag("guard_deep_freeze_${app.packageName}")
+                        ) {
+                            Icon(QuellIcons.AcUnit, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Spacer(modifier = Modifier.width(5.dp))
+                            Text(s.deepFreezeButton, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        }
+                    } else {
+                        Button(
+                            onClick = onToggleDeepFreeze,
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+                            modifier = Modifier
+                                .weight(1f)
+                                .heightIn(min = 48.dp)
+                                .testTag("guard_deep_freeze_${app.packageName}")
+                        ) {
+                            Icon(QuellIcons.WbSunny, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Spacer(modifier = Modifier.width(5.dp))
+                            Text(s.enableAppButton, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        }
                     }
-                    val sweeps = app.backgroundPolicy?.sweepCount ?: 0
-                    if (sweeps > 0) {
-                        StatusPill(text = "${s.sweptTimesPrefix} ${sweeps}x", accent = MaterialTheme.colorScheme.primary)
+                    OutlinedButton(
+                        onClick = onPinShortcut,
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+                        modifier = Modifier
+                            .weight(1f)
+                            .heightIn(min = 48.dp)
+                            .testTag("guard_pin_shortcut_${app.packageName}")
+                    ) {
+                        Icon(QuellIcons.Apps, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(modifier = Modifier.width(5.dp))
+                        Text(s.pinShortcutButton, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    }
+                    OutlinedButton(
+                        onClick = onLaunchApp,
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+                        modifier = Modifier
+                            .heightIn(min = 48.dp)
+                            .testTag("guard_launch_${app.packageName}")
+                    ) {
+                        Icon(QuellIcons.OpenInNew, contentDescription = "${s.launchAppButton}: ${app.appLabel}", modifier = Modifier.size(16.dp))
+                        Spacer(modifier = Modifier.width(4.dp))
+                        Text(s.launchAppButton, maxLines = 1)
                     }
                 }
             }
-            IconButton(
-                onClick = onShowAdb,
-                modifier = Modifier.testTag("guard_adb_${app.packageName}")
-            ) {
-                Icon(
-                    imageVector = QuellIcons.Terminal,
-                    contentDescription = "${s.adbCommandButton}: ${app.appLabel}",
-                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                    modifier = Modifier.size(20.dp)
-                )
-            }
-            Switch(
-                checked = app.isBackgroundRestricted,
-                onCheckedChange = onToggleRestrict,
-                modifier = Modifier.testTag("guard_switch_${app.packageName}")
-            )
         }
     }
 }

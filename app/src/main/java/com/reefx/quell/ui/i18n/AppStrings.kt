@@ -296,7 +296,14 @@ data class AppStrings(
     val lockdownActivatedToastSuffix: String,
     val lockdownExitedToastPrefix: String,
     val lockdownExitedToastSuffix: String,
-    val lockdownExitedNoPrivToast: String
+    val lockdownExitedNoPrivToast: String,
+
+    // Deep Freeze + Home Screen Unfreeze Shortcut
+    val deepFreezeButton: String,
+    val deepFreezeActivePill: String,
+    val pinShortcutButton: String,
+    val pinShortcutSentToast: String,
+    val pinShortcutUnsupportedToast: String
 ) {
     fun filterLabel(filter: AppFilter): String = when (filter) {
         AppFilter.ALL -> filterAll
@@ -628,7 +635,12 @@ val EnglishStrings = AppStrings(
     lockdownActivatedToastSuffix = "apps suspended.",
     lockdownExitedToastPrefix = "Lockdown exited •",
     lockdownExitedToastSuffix = "apps restored.",
-    lockdownExitedNoPrivToast = "Lockdown Home closed. Re-enable Shizuku to unsuspend remaining apps if needed."
+    lockdownExitedNoPrivToast = "Lockdown Home closed. Re-enable Shizuku to unsuspend remaining apps if needed.",
+    deepFreezeButton = "Deep Freeze",
+    deepFreezeActivePill = "DEEP FREEZE",
+    pinShortcutButton = "Home Icon",
+    pinShortcutSentToast = "Home screen launch icon created. Tap it anytime to unfreeze & open.",
+    pinShortcutUnsupportedToast = "Your current launcher does not support pinned shortcuts."
 )
 
 val IndonesianStrings: AppStrings by lazy { AppStrings(
@@ -871,7 +883,12 @@ val IndonesianStrings: AppStrings by lazy { AppStrings(
     lockdownActivatedToastSuffix = "aplikasi dibekukan.",
     lockdownExitedToastPrefix = "Lockdown dimatikan •",
     lockdownExitedToastSuffix = "aplikasi dipulihkan.",
-    lockdownExitedNoPrivToast = "Layar Lockdown ditutup. Aktifkan kembali Shizuku bila masih ada aplikasi yang perlu dicairkan."
+    lockdownExitedNoPrivToast = "Layar Lockdown ditutup. Aktifkan kembali Shizuku bila masih ada aplikasi yang perlu dicairkan.",
+    deepFreezeButton = "Beku Total",
+    deepFreezeActivePill = "BEKU TOTAL",
+    pinShortcutButton = "Ikon Beranda",
+    pinShortcutSentToast = "Ikon pintasan dikirim ke Beranda. Ketuk ikon itu kapan saja untuk otomatis cairkan & buka aplikasi.",
+    pinShortcutUnsupportedToast = "Launcher saat ini tidak mendukung pembuatan ikon pintasan otomatis."
 ) }
 
 val SpanishStrings: AppStrings by lazy { EnglishStrings.copy(
